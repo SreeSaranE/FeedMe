@@ -33,10 +33,13 @@ yarn-error.*
 # local env files (hold the Gemini API key)
 .env
 .env*.local
+.env.*
 
 # typescript
 *.tsbuildinfo
 
 # generated native folders
-/ios
-/android
+ios/
+android/
+
+docs/

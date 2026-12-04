@@ -1,0 +1,113 @@
+import 'react-native-url-polyfill/auto';
+import { Platform } from 'react-native';
+import * as SecureStore from 'expo-secure-store';
+import { createClient } from '@supabase/supabase-js';
+
+// Stay safely below expo-secure-store's 2,048-byte per-key limit
+const CHUNK_SIZE = 1500;
+
+const countKey = (key: string) => `${key}.__chunks`;
+const chunkKey = (key: string, index: number) => `${key}.__chunk.${index}`;
+
+async function getChunkCount(key: string): Promise<number> {
+  const raw = await SecureStore.getItemAsync(countKey(key));
+  if (!raw) return 0;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+const ExpoSecureStoreAdapter = {
+  getItem: async (key: string): Promise<string | null> => {
+    if (Platform.OS === 'web') {
+      return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+    }
+
+    const count = await getChunkCount(key);
+    if (count > 0) {
+      const parts: string[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const part = await SecureStore.getItemAsync(chunkKey(key, i));
+        if (part === null) return null;
+        parts.push(part);
+      }
+      return parts.join('');
+    }
+
+    return SecureStore.getItemAsync(key);
+  },
+
+  setItem: async (key: string, value: string): Promise<void> => {
+    if (Platform.OS === 'web') {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(key, value);
+      return;
+    }
+
+    const prevCount = await getChunkCount(key);
+
+    if (value.length <= CHUNK_SIZE) {
+      await SecureStore.setItemAsync(key, value);
+      if (prevCount > 0) {
+        await SecureStore.deleteItemAsync(countKey(key));
+        for (let i = 0; i < prevCount; i += 1) {
+          await SecureStore.deleteItemAsync(chunkKey(key, i));
+        }
+      }
+      return;
+    }
+
+    const chunks: string[] = [];
+    for (let offset = 0; offset < value.length; offset += CHUNK_SIZE) {
+      chunks.push(value.slice(offset, offset + CHUNK_SIZE));
+    }
+
+    for (let i = 0; i < chunks.length; i += 1) {
+      await SecureStore.setItemAsync(chunkKey(key, i), chunks[i]);
+    }
+    await SecureStore.setItemAsync(countKey(key), String(chunks.length));
+    await SecureStore.deleteItemAsync(key).catch(() => undefined);
+
+    for (let i = chunks.length; i < prevCount; i += 1) {
+      await SecureStore.deleteItemAsync(chunkKey(key, i));
+    }
+  },
+
+  removeItem: async (key: string): Promise<void> => {
+    if (Platform.OS === 'web') {
+      if (typeof localStorage !== 'undefined') localStorage.removeItem(key);
+      return;
+    }
+
+    const count = await getChunkCount(key);
+    if (count > 0) {
+      for (let i = 0; i < count; i += 1) {
+        await SecureStore.deleteItemAsync(chunkKey(key, i));
+      }
+      await SecureStore.deleteItemAsync(countKey(key));
+    }
+    await SecureStore.deleteItemAsync(key).catch(() => undefined);
+  },
+};
+
+const rawSupabaseUrl = (process.env.EXPO_PUBLIC_SUPABASE_URL ?? '').trim();
+const rawSupabaseAnonKey = (process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY ?? '').trim();
+
+if (!__DEV__) {
+  if (!rawSupabaseUrl || !rawSupabaseUrl.startsWith('https://')) {
+    throw new Error('Production builds require an HTTPS EXPO_PUBLIC_SUPABASE_URL.');
+  }
+  if (!rawSupabaseAnonKey) {
+    throw new Error('Production builds require EXPO_PUBLIC_SUPABASE_ANON_KEY.');
+  }
+}
+
+const supabaseUrl = rawSupabaseUrl || 'https://placeholder.supabase.co';
+const supabaseAnonKey = rawSupabaseAnonKey || 'placeholder-anon-key';
+
+export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+  auth: {
+    storage: ExpoSecureStoreAdapter,
+    autoRefreshToken: true,
+    persistSession: true,
+    detectSessionInUrl: false,
+  },
+});

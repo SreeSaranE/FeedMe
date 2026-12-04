@@ -1,0 +1,217 @@
+from datetime import timedelta
+from email.utils import format_datetime
+
+import httpx
+import pytest
+import respx
+from httpx import AsyncClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_settings
+from app.core.url_safety import canonicalize_url, hash_url, validate_external_url
+from app.db.base import utc_now
+from app.db.models import Article, ProcessingJob, RssSource
+from app.pipeline import runner as runner_module
+
+
+def _build_rss(items: list[tuple[str, str, str, str]]) -> bytes:
+    """Build a minimal valid RSS 2.0 feed from `(guid, title, link, description)` tuples."""
+    pub = format_datetime(utc_now())
+    item_xml = []
+    for guid, title, link, desc in items:
+        item_xml.append(
+            f"""
+            <item>
+              <guid>{guid}</guid>
+              <title>{title}</title>
+              <link>{link}</link>
+              <pubDate>{pub}</pubDate>
+              <description>{desc}</description>
+            </item>
+            """
+        )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<rss version='2.0'><channel><title>Test Feed</title>"
+        + "".join(item_xml)
+        + "</channel></rss>"
+    ).encode("utf-8")
+
+
+@pytest.fixture
+def disable_dns_checks(monkeypatch):
+    orig = validate_external_url
+    monkeypatch.setattr(
+        "app.core.url_safety.validate_external_url",
+        lambda url, check_dns=True: orig(url, check_dns=False),
+    )
+
+
+async def _create_due_source(
+    db: AsyncSession,
+    *,
+    url: str,
+    title: str = "Test Feed",
+    subscribers: int = 1,
+) -> RssSource:
+    canon = canonicalize_url(url)
+    source = RssSource(
+        canonical_url=canon,
+        url_hash=hash_url(canon),
+        title=title,
+        subscriber_count=subscribers,
+        next_poll_at=utc_now() - timedelta(minutes=5),
+    )
+    db.add(source)
+    await db.commit()
+    await db.refresh(source)
+    return source
+
+
+async def test_internal_endpoint_requires_valid_cron_secret(client: AsyncClient) -> None:
+    resp_missing = await client.post("/internal/jobs/process-feeds")
+    assert resp_missing.status_code == 403
+    assert resp_missing.json()["error"]["code"] == "FORBIDDEN"
+
+    resp_wrong = await client.post(
+        "/internal/jobs/process-feeds",
+        headers={"X-Cron-Secret": "wrong-secret"},
+    )
+    assert resp_wrong.status_code == 403
+
+
+@respx.mock
+async def test_poll_inserts_deduplicates_enriches_and_respects_304(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    disable_dns_checks,
+) -> None:
+    feed_url = "https://news.example.com/rss.xml"
+    source = await _create_due_source(db_session, url=feed_url, title="Example News")
+    # Inactive feed (0 subscribers) must not be polled
+    await _create_due_source(
+        db_session, url="https://unused.example.com/rss.xml", title="Unused", subscribers=0
+    )
+
+    long_body = "Detailed engineering architecture analysis. " * 12
+    rss_xml = _build_rss(
+        [
+            ("guid-1", "Long Post", "https://news.example.com/p/1?utm_source=rss", long_body),
+            ("guid-2", "Short Teaser", "https://news.example.com/p/2", "Short teaser."),
+        ]
+    )
+
+    respx.get(feed_url).mock(
+        return_value=httpx.Response(
+            200,
+            content=rss_xml,
+            headers={"ETag": '"v1"', "Last-Modified": "Wed, 02 Dec 2026 07:00:00 GMT"},
+        )
+    )
+    article_html = (
+        "<html><body><article><h1>Short Teaser</h1>"
+        + ("<p>Full extracted paragraph explaining database internals.</p>" * 15)
+        + "</article></body></html>"
+    ).encode("utf-8")
+    respx.get("https://news.example.com/p/2").mock(
+        return_value=httpx.Response(200, content=article_html)
+    )
+
+    cron_headers = {"X-Cron-Secret": get_settings().cron_secret}
+    resp = await client.post("/internal/jobs/process-feeds?wait=true", headers=cron_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "completed"
+    assert body["feeds_processed"] == 1
+    assert body["articles_inserted"] == 2
+
+    articles = list((await db_session.execute(select(Article))).scalars().all())
+    assert len(articles) == 2
+    by_guid = {a.external_guid: a for a in articles}
+    assert by_guid["guid-1"].canonical_url == "https://news.example.com/p/1"
+    assert by_guid["guid-2"].raw_excerpt is not None
+    assert "database internals" in by_guid["guid-2"].raw_excerpt
+    assert len(by_guid["guid-2"].raw_excerpt) <= 1500
+
+    await db_session.refresh(source)
+    assert source.etag == '"v1"'
+    assert source.last_modified == "Wed, 02 Dec 2026 07:00:00 GMT"
+
+    # Re-poll same feed with mutated URLs/UTM params -> zero duplicates
+    source.next_poll_at = utc_now() - timedelta(minutes=1)
+    await db_session.commit()
+
+    dup_rss = _build_rss(
+        [
+            ("guid-1", "Long Post", "https://news.example.com/p/1?utm_medium=social", long_body),
+            ("guid-2", "Short Teaser", "https://news.example.com/p/2-renamed", "Short teaser."),
+        ]
+    )
+    respx.get(feed_url).mock(return_value=httpx.Response(200, content=dup_rss))
+
+    resp2 = await client.post("/internal/jobs/process-feeds?wait=true", headers=cron_headers)
+    assert resp2.status_code == 200
+    assert resp2.json()["articles_inserted"] == 0
+
+    # Re-poll returning 304 Not Modified sends conditional headers & backs off interval
+    source.next_poll_at = utc_now() - timedelta(minutes=1)
+    await db_session.commit()
+    prev_interval = source.poll_interval_minutes
+
+    route_304 = respx.get(feed_url).mock(return_value=httpx.Response(304))
+    resp3 = await client.post("/internal/jobs/process-feeds?wait=true", headers=cron_headers)
+    assert resp3.status_code == 200
+    assert route_304.calls.last.request.headers["If-None-Match"] == '"v1"'
+
+    await db_session.refresh(source)
+    assert source.poll_interval_minutes > prev_interval
+
+    jobs = list((await db_session.execute(select(ProcessingJob))).scalars().all())
+    assert len(jobs) == 3
+
+
+@respx.mock
+async def test_failing_feed_backs_off_without_blocking_healthy_feed(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    disable_dns_checks,
+) -> None:
+    bad_url = "https://broken.example.com/rss.xml"
+    good_url = "https://healthy.example.com/rss.xml"
+
+    bad_source = await _create_due_source(db_session, url=bad_url, title="Broken Feed")
+    bad_source.consecutive_failures = 4  # Next failure hits DEGRADED_FAILURE_THRESHOLD (5)
+    good_source = await _create_due_source(db_session, url=good_url, title="Healthy Feed")
+    await db_session.commit()
+
+    respx.get(bad_url).mock(return_value=httpx.Response(503))
+    respx.get(good_url).mock(
+        return_value=httpx.Response(
+            200,
+            content=_build_rss(
+                [("ok-1", "Healthy Item", "https://healthy.example.com/1", "A" * 350)]
+            ),
+        )
+    )
+
+    cron_headers = {"X-Cron-Secret": get_settings().cron_secret}
+    resp = await client.post("/internal/jobs/process-feeds?wait=true", headers=cron_headers)
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "partial"
+    assert resp.json()["feeds_processed"] == 2
+    assert resp.json()["articles_inserted"] == 1
+
+    await db_session.refresh(bad_source)
+    await db_session.refresh(good_source)
+    assert bad_source.consecutive_failures == 5
+    assert bad_source.status == "degraded"
+    assert good_source.status == "active"
+
+
+async def test_overlapping_pipeline_run_is_skipped(client: AsyncClient) -> None:
+    cron_headers = {"X-Cron-Secret": get_settings().cron_secret}
+    async with runner_module._IN_PROCESS_LOCK:
+        resp = await client.post("/internal/jobs/process-feeds?wait=true", headers=cron_headers)
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "skipped", "reason": "already_running"}

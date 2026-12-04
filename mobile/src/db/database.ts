@@ -1,0 +1,517 @@
+import { Platform } from 'react-native';
+import type * as SQLiteType from 'expo-sqlite';
+
+import type { Article, SyncResponse, SyncSubscriptionItem } from '../types';
+
+export interface OutboxEntry {
+  id: string;
+  article_id: string;
+  is_read: number | null;
+  is_bookmarked: number | null;
+  client_updated_at: string;
+  idempotency_key: string;
+}
+
+interface ArticleRow {
+  id: string;
+  source_id: string;
+  source_name: string;
+  title: string;
+  canonical_url: string;
+  published_at: string;
+  image_url: string | null;
+  category: string | null;
+  bullet_summary: string;
+  significance: string;
+  is_read: number;
+  is_bookmarked: number;
+  updated_at: string;
+}
+
+const isWeb = Platform.OS === 'web';
+
+// Web fallback store (avoids expo-sqlite WASM/COOP/COEP requirement on Expo Web)
+const webArticles = new Map<string, Article>();
+const webSubscriptions = new Map<string, SyncSubscriptionItem>();
+const webMeta = new Map<string, string>();
+let webOutbox: (OutboxEntry & { created_at: number })[] = [];
+
+const WEB_META_PREFIX = 'feedme_meta_';
+
+function webGetMeta(key: string): string | null {
+  if (typeof localStorage !== 'undefined') {
+    const val = localStorage.getItem(`${WEB_META_PREFIX}${key}`);
+    if (val !== null) return val;
+  }
+  return webMeta.get(key) ?? null;
+}
+
+function webSetMeta(key: string, value: string): void {
+  webMeta.set(key, value);
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(`${WEB_META_PREFIX}${key}`, value);
+  }
+}
+
+function webClearMeta(): void {
+  if (typeof localStorage !== 'undefined') {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(WEB_META_PREFIX)) {
+        keysToRemove.push(k);
+      }
+    }
+    for (const k of keysToRemove) {
+      localStorage.removeItem(k);
+    }
+  }
+  webMeta.clear();
+}
+
+let dbPromise: Promise<SQLiteType.SQLiteDatabase> | null = null;
+
+function generateId(): string {
+  const webCrypto = globalThis.crypto;
+  if (webCrypto && typeof webCrypto.randomUUID === 'function') {
+    return webCrypto.randomUUID();
+  }
+  if (webCrypto && typeof webCrypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    webCrypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+async function initSchema(db: SQLiteType.SQLiteDatabase): Promise<void> {
+  await db.execAsync(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+
+    CREATE TABLE IF NOT EXISTS articles (
+      id TEXT PRIMARY KEY NOT NULL,
+      source_id TEXT NOT NULL,
+      source_name TEXT NOT NULL,
+      title TEXT NOT NULL,
+      canonical_url TEXT NOT NULL,
+      published_at TEXT NOT NULL,
+      image_url TEXT,
+      category TEXT,
+      bullet_summary TEXT NOT NULL,
+      significance TEXT NOT NULL,
+      is_read INTEGER NOT NULL DEFAULT 0,
+      is_bookmarked INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_local_articles_published
+      ON articles (published_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_local_articles_flags
+      ON articles (is_read, is_bookmarked);
+
+    CREATE TABLE IF NOT EXISTS subscriptions (
+      id TEXT PRIMARY KEY NOT NULL,
+      source_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      custom_name TEXT,
+      icon_url TEXT,
+      default_topic_id TEXT,
+      is_enabled INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'active',
+      deleted_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sync_meta (
+      key TEXT PRIMARY KEY NOT NULL,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sync_outbox (
+      id TEXT PRIMARY KEY NOT NULL,
+      article_id TEXT NOT NULL,
+      is_read INTEGER,
+      is_bookmarked INTEGER,
+      client_updated_at TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+  `);
+}
+
+export async function getLocalDb(): Promise<SQLiteType.SQLiteDatabase> {
+  if (!dbPromise) {
+    dbPromise = (async () => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const SQLite = require('expo-sqlite') as typeof SQLiteType;
+      const db = await SQLite.openDatabaseAsync('feedme.db');
+      await initSchema(db);
+      return db;
+    })();
+  }
+  return dbPromise;
+}
+
+function rowToArticle(row: ArticleRow): Article {
+  let bullets: string[] = [];
+  try {
+    const parsed = JSON.parse(row.bullet_summary);
+    if (Array.isArray(parsed)) {
+      bullets = parsed.map((item) => String(item));
+    }
+  } catch {
+    bullets = [];
+  }
+
+  return {
+    id: row.id,
+    source_id: row.source_id,
+    source_name: row.source_name,
+    title: row.title,
+    canonical_url: row.canonical_url,
+    published_at: row.published_at,
+    image_url: row.image_url,
+    category: row.category,
+    bullet_summary: bullets,
+    significance: row.significance,
+    is_read: row.is_read === 1,
+    is_bookmarked: row.is_bookmarked === 1,
+    updated_at: row.updated_at,
+  };
+}
+
+export async function queryLocalArticles(params: {
+  filter: 'all' | 'unread' | 'bookmarked';
+  searchQuery?: string;
+  limit?: number;
+}): Promise<Article[]> {
+  const limit = params.limit ?? 200;
+
+  if (isWeb) {
+    const disabledSourceIds = new Set(
+      Array.from(webSubscriptions.values())
+        .filter((s) => !s.is_enabled)
+        .map((s) => s.source_id)
+    );
+    const q = params.searchQuery?.trim().toLowerCase() ?? '';
+    return Array.from(webArticles.values())
+      .filter((a) => {
+        if (!a.is_bookmarked && disabledSourceIds.has(a.source_id)) return false;
+        if (params.filter === 'unread' && a.is_read) return false;
+        if (params.filter === 'bookmarked' && !a.is_bookmarked) return false;
+        if (q) {
+          return (
+            a.title.toLowerCase().includes(q) ||
+            a.significance.toLowerCase().includes(q) ||
+            a.source_name.toLowerCase().includes(q)
+          );
+        }
+        return true;
+      })
+      .sort((a, b) => b.published_at.localeCompare(a.published_at))
+      .slice(0, limit);
+  }
+
+  const db = await getLocalDb();
+  const clauses: string[] = [
+    '(is_bookmarked = 1 OR NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.source_id = articles.source_id AND s.is_enabled = 0))',
+  ];
+  const args: (string | number)[] = [];
+
+  if (params.filter === 'unread') {
+    clauses.push('is_read = 0');
+  } else if (params.filter === 'bookmarked') {
+    clauses.push('is_bookmarked = 1');
+  }
+
+  const trimmed = params.searchQuery?.trim();
+  if (trimmed) {
+    const pattern = `%${trimmed}%`;
+    clauses.push('(title LIKE ? OR significance LIKE ? OR source_name LIKE ?)');
+    args.push(pattern, pattern, pattern);
+  }
+
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  args.push(limit);
+
+  const rows = await db.getAllAsync<ArticleRow>(
+    `SELECT * FROM articles ${where} ORDER BY published_at DESC LIMIT ?`,
+    args
+  );
+  return rows.map(rowToArticle);
+}
+
+export async function getLocalArticleById(articleId: string): Promise<Article | null> {
+  if (isWeb) {
+    return webArticles.get(articleId) ?? null;
+  }
+  const db = await getLocalDb();
+  const row = await db.getFirstAsync<ArticleRow>('SELECT * FROM articles WHERE id = ?', [
+    articleId,
+  ]);
+  return row ? rowToArticle(row) : null;
+}
+
+export async function getSyncMeta(key: string): Promise<string | null> {
+  if (isWeb) {
+    return webGetMeta(key);
+  }
+  const db = await getLocalDb();
+  const row = await db.getFirstAsync<{ value: string }>(
+    'SELECT value FROM sync_meta WHERE key = ?',
+    [key]
+  );
+  return row?.value ?? null;
+}
+
+export async function setSyncMeta(key: string, value: string): Promise<void> {
+  if (isWeb) {
+    webSetMeta(key, value);
+    return;
+  }
+  const db = await getLocalDb();
+  await db.runAsync(
+    `INSERT INTO sync_meta (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    [key, value]
+  );
+}
+
+export async function upsertSyncDelta(delta: SyncResponse, saveCursor: boolean): Promise<void> {
+  if (isWeb) {
+    for (const sub of delta.subscriptions) {
+      if (sub.deleted_at) {
+        webSubscriptions.delete(sub.id);
+        for (const [artId, art] of webArticles.entries()) {
+          if (art.source_id === sub.source_id && !art.is_bookmarked) {
+            webArticles.delete(artId);
+          }
+        }
+      } else {
+        webSubscriptions.set(sub.id, sub);
+      }
+    }
+    for (const art of delta.articles) {
+      const existing = webArticles.get(art.id);
+      webArticles.set(art.id, {
+        ...art,
+        is_read: existing?.is_read ?? false,
+        is_bookmarked: existing?.is_bookmarked ?? false,
+      });
+    }
+    for (const st of delta.article_states) {
+      const existing = webArticles.get(st.article_id);
+      if (existing) {
+        webArticles.set(st.article_id, {
+          ...existing,
+          is_read: st.is_read,
+          is_bookmarked: st.is_bookmarked,
+        });
+      }
+    }
+    if (saveCursor) {
+      webSetMeta('last_sync_cursor', delta.server_time);
+    }
+    return;
+  }
+
+  const db = await getLocalDb();
+  await db.withTransactionAsync(async () => {
+    for (const sub of delta.subscriptions) {
+      if (sub.deleted_at) {
+        await db.runAsync('DELETE FROM subscriptions WHERE id = ?', [sub.id]);
+        await db.runAsync(
+          'DELETE FROM articles WHERE source_id = ? AND is_bookmarked = 0',
+          [sub.source_id]
+        );
+      } else {
+        await db.runAsync(
+          `INSERT INTO subscriptions (
+             id, source_id, title, custom_name, icon_url, default_topic_id,
+             is_enabled, status, deleted_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             title = excluded.title,
+             custom_name = excluded.custom_name,
+             icon_url = excluded.icon_url,
+             default_topic_id = excluded.default_topic_id,
+             is_enabled = excluded.is_enabled,
+             status = excluded.status,
+             deleted_at = excluded.deleted_at,
+             updated_at = excluded.updated_at`,
+          [
+            sub.id,
+            sub.source_id,
+            sub.title,
+            sub.custom_name,
+            sub.icon_url,
+            sub.default_topic_id,
+            sub.is_enabled ? 1 : 0,
+            sub.status,
+            sub.deleted_at,
+            sub.updated_at,
+          ]
+        );
+      }
+    }
+
+    for (const art of delta.articles) {
+      await db.runAsync(
+        `INSERT INTO articles (
+           id, source_id, source_name, title, canonical_url, published_at,
+           image_url, category, bullet_summary, significance, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           source_name = excluded.source_name,
+           title = excluded.title,
+           canonical_url = excluded.canonical_url,
+           published_at = excluded.published_at,
+           image_url = excluded.image_url,
+           category = excluded.category,
+           bullet_summary = excluded.bullet_summary,
+           significance = excluded.significance,
+           updated_at = excluded.updated_at`,
+        [
+          art.id,
+          art.source_id,
+          art.source_name,
+          art.title,
+          art.canonical_url,
+          art.published_at,
+          art.image_url,
+          art.category,
+          JSON.stringify(art.bullet_summary),
+          art.significance,
+          art.updated_at,
+        ]
+      );
+    }
+
+    for (const st of delta.article_states) {
+      await db.runAsync(
+        `UPDATE articles
+         SET is_read = ?, is_bookmarked = ?
+         WHERE id = ?`,
+        [st.is_read ? 1 : 0, st.is_bookmarked ? 1 : 0, st.article_id]
+      );
+    }
+
+    if (saveCursor) {
+      await db.runAsync(
+        `INSERT INTO sync_meta (key, value) VALUES ('last_sync_cursor', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        [delta.server_time]
+      );
+    }
+  });
+}
+
+export async function applyLocalArticleState(
+  articleId: string,
+  patch: { is_read?: boolean; is_bookmarked?: boolean }
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const outboxId = generateId();
+  const idempotencyKey = generateId();
+
+  if (isWeb) {
+    const existing = webArticles.get(articleId);
+    if (existing) {
+      webArticles.set(articleId, {
+        ...existing,
+        ...(patch.is_read !== undefined ? { is_read: patch.is_read } : {}),
+        ...(patch.is_bookmarked !== undefined ? { is_bookmarked: patch.is_bookmarked } : {}),
+      });
+    }
+    webOutbox.push({
+      id: outboxId,
+      article_id: articleId,
+      is_read: patch.is_read === undefined ? null : patch.is_read ? 1 : 0,
+      is_bookmarked: patch.is_bookmarked === undefined ? null : patch.is_bookmarked ? 1 : 0,
+      client_updated_at: nowIso,
+      idempotency_key: idempotencyKey,
+      created_at: Date.now(),
+    });
+    return;
+  }
+
+  const db = await getLocalDb();
+  await db.withTransactionAsync(async () => {
+    if (patch.is_read !== undefined && patch.is_bookmarked !== undefined) {
+      await db.runAsync(
+        'UPDATE articles SET is_read = ?, is_bookmarked = ? WHERE id = ?',
+        [patch.is_read ? 1 : 0, patch.is_bookmarked ? 1 : 0, articleId]
+      );
+    } else if (patch.is_read !== undefined) {
+      await db.runAsync('UPDATE articles SET is_read = ? WHERE id = ?', [
+        patch.is_read ? 1 : 0,
+        articleId,
+      ]);
+    } else if (patch.is_bookmarked !== undefined) {
+      await db.runAsync('UPDATE articles SET is_bookmarked = ? WHERE id = ?', [
+        patch.is_bookmarked ? 1 : 0,
+        articleId,
+      ]);
+    }
+
+    await db.runAsync(
+      `INSERT INTO sync_outbox (
+         id, article_id, is_read, is_bookmarked, client_updated_at, idempotency_key, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        outboxId,
+        articleId,
+        patch.is_read === undefined ? null : patch.is_read ? 1 : 0,
+        patch.is_bookmarked === undefined ? null : patch.is_bookmarked ? 1 : 0,
+        nowIso,
+        idempotencyKey,
+        Date.now(),
+      ]
+    );
+  });
+}
+
+export async function readOutbox(limit = 50): Promise<OutboxEntry[]> {
+  if (isWeb) {
+    return webOutbox.slice(0, limit).map(({ created_at: _c, ...rest }) => rest);
+  }
+  const db = await getLocalDb();
+  return db.getAllAsync<OutboxEntry>(
+    'SELECT id, article_id, is_read, is_bookmarked, client_updated_at, idempotency_key FROM sync_outbox ORDER BY created_at ASC LIMIT ?',
+    [limit]
+  );
+}
+
+export async function deleteOutboxIds(ids: string[]): Promise<void> {
+  if (!ids.length) return;
+  if (isWeb) {
+    const idSet = new Set(ids);
+    webOutbox = webOutbox.filter((row) => !idSet.has(row.id));
+    return;
+  }
+  const db = await getLocalDb();
+  const placeholders = ids.map(() => '?').join(',');
+  await db.runAsync(`DELETE FROM sync_outbox WHERE id IN (${placeholders})`, ids);
+}
+
+export async function clearLocalDatabase(): Promise<void> {
+  if (isWeb) {
+    webArticles.clear();
+    webSubscriptions.clear();
+    webOutbox = [];
+    webClearMeta();
+    return;
+  }
+  const db = await getLocalDb();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync('DELETE FROM sync_outbox');
+    await db.runAsync('DELETE FROM sync_meta');
+    await db.runAsync('DELETE FROM subscriptions');
+    await db.runAsync('DELETE FROM articles');
+  });
+}

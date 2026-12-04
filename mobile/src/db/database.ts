@@ -1,7 +1,7 @@
 import { Platform } from 'react-native';
 import type * as SQLiteType from 'expo-sqlite';
 
-import type { Article, SyncResponse, SyncSubscriptionItem } from '../types';
+import type { Article, CustomCategory, SyncResponse, SyncSubscriptionItem } from '../types';
 
 export interface OutboxEntry {
   id: string;
@@ -35,6 +35,45 @@ const webArticles = new Map<string, Article>();
 const webSubscriptions = new Map<string, SyncSubscriptionItem>();
 const webMeta = new Map<string, string>();
 let webOutbox: (OutboxEntry & { created_at: number })[] = [];
+
+const WEB_CUSTOM_CATS_KEY = 'feedme_custom_categories';
+const WEB_SUB_CATS_KEY = 'feedme_subscription_categories';
+
+function webLoadCustomCategories(): CustomCategory[] {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(WEB_CUSTOM_CATS_KEY);
+      if (raw) return JSON.parse(raw) as CustomCategory[];
+    } catch {
+      // Ignore malformed storage
+    }
+  }
+  return [];
+}
+
+function webSaveCustomCategories(items: CustomCategory[]): void {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(WEB_CUSTOM_CATS_KEY, JSON.stringify(items));
+  }
+}
+
+function webLoadSubCategories(): Record<string, string> {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(WEB_SUB_CATS_KEY);
+      if (raw) return JSON.parse(raw) as Record<string, string>;
+    } catch {
+      // Ignore malformed storage
+    }
+  }
+  return {};
+}
+
+function webSaveSubCategories(map: Record<string, string>): void {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(WEB_SUB_CATS_KEY, JSON.stringify(map));
+  }
+}
 
 const WEB_META_PREFIX = 'feedme_meta_';
 
@@ -140,6 +179,18 @@ async function initSchema(db: SQLiteType.SQLiteDatabase): Promise<void> {
       client_updated_at TEXT NOT NULL,
       idempotency_key TEXT NOT NULL,
       created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS custom_categories (
+      id TEXT PRIMARY KEY NOT NULL,
+      name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS subscription_categories (
+      subscription_id TEXT PRIMARY KEY NOT NULL,
+      category_name TEXT NOT NULL,
+      updated_at TEXT NOT NULL
     );
   `);
 }
@@ -611,6 +662,8 @@ export async function clearLocalDatabase(): Promise<void> {
     webSubscriptions.clear();
     webOutbox = [];
     webClearMeta();
+    webSaveCustomCategories([]);
+    webSaveSubCategories({});
     return;
   }
   const db = await getLocalDb();
@@ -619,5 +672,188 @@ export async function clearLocalDatabase(): Promise<void> {
     await db.runAsync('DELETE FROM sync_meta');
     await db.runAsync('DELETE FROM subscriptions');
     await db.runAsync('DELETE FROM articles');
+    await db.runAsync('DELETE FROM subscription_categories');
+    await db.runAsync('DELETE FROM custom_categories');
   });
+}
+
+export async function listCustomCategories(): Promise<CustomCategory[]> {
+  if (isWeb) {
+    return webLoadCustomCategories().sort((a, b) => a.name.localeCompare(b.name));
+  }
+  const db = await getLocalDb();
+  return db.getAllAsync<CustomCategory>(
+    'SELECT id, name, created_at FROM custom_categories ORDER BY name COLLATE NOCASE ASC'
+  );
+}
+
+export async function createCustomCategory(rawName: string): Promise<CustomCategory> {
+  const name = rawName.trim();
+  if (!name) {
+    throw new Error('Category name cannot be empty.');
+  }
+  const nowIso = new Date().toISOString();
+
+  if (isWeb) {
+    const current = webLoadCustomCategories();
+    const existing = current.find((c) => c.name.toLowerCase() === name.toLowerCase());
+    if (existing) return existing;
+    const created: CustomCategory = { id: generateId(), name, created_at: nowIso };
+    webSaveCustomCategories([...current, created]);
+    return created;
+  }
+
+  const db = await getLocalDb();
+  const existing = await db.getFirstAsync<CustomCategory>(
+    'SELECT id, name, created_at FROM custom_categories WHERE name = ? COLLATE NOCASE',
+    [name]
+  );
+  if (existing) return existing;
+
+  const created: CustomCategory = { id: generateId(), name, created_at: nowIso };
+  await db.runAsync(
+    'INSERT INTO custom_categories (id, name, created_at) VALUES (?, ?, ?)',
+    [created.id, created.name, created.created_at]
+  );
+  return created;
+}
+
+export async function renameCustomCategory(id: string, rawName: string): Promise<CustomCategory> {
+  const name = rawName.trim();
+  if (!name) {
+    throw new Error('Category name cannot be empty.');
+  }
+
+  if (isWeb) {
+    const current = webLoadCustomCategories();
+    const target = current.find((c) => c.id === id);
+    if (!target) throw new Error('Category not found.');
+    const conflict = current.find(
+      (c) => c.id !== id && c.name.toLowerCase() === name.toLowerCase()
+    );
+    if (conflict) throw new Error(`Category "${conflict.name}" already exists.`);
+    const oldName = target.name;
+    const updated: CustomCategory = { ...target, name };
+    webSaveCustomCategories(current.map((c) => (c.id === id ? updated : c)));
+
+    const subMap = webLoadSubCategories();
+    let changed = false;
+    for (const [subId, cat] of Object.entries(subMap)) {
+      if (cat.toLowerCase() === oldName.toLowerCase()) {
+        subMap[subId] = name;
+        changed = true;
+      }
+    }
+    if (changed) webSaveSubCategories(subMap);
+    return updated;
+  }
+
+  const db = await getLocalDb();
+  const target = await db.getFirstAsync<CustomCategory>(
+    'SELECT id, name, created_at FROM custom_categories WHERE id = ?',
+    [id]
+  );
+  if (!target) throw new Error('Category not found.');
+
+  const conflict = await db.getFirstAsync<CustomCategory>(
+    'SELECT id, name, created_at FROM custom_categories WHERE id != ? AND name = ? COLLATE NOCASE',
+    [id, name]
+  );
+  if (conflict) throw new Error(`Category "${conflict.name}" already exists.`);
+
+  const nowIso = new Date().toISOString();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync('UPDATE custom_categories SET name = ? WHERE id = ?', [name, id]);
+    await db.runAsync(
+      'UPDATE subscription_categories SET category_name = ?, updated_at = ? WHERE category_name = ? COLLATE NOCASE',
+      [name, nowIso, target.name]
+    );
+  });
+  return { ...target, name };
+}
+
+export async function deleteCustomCategory(id: string): Promise<void> {
+  if (isWeb) {
+    const current = webLoadCustomCategories();
+    const target = current.find((c) => c.id === id);
+    if (!target) return;
+    webSaveCustomCategories(current.filter((c) => c.id !== id));
+
+    const subMap = webLoadSubCategories();
+    let changed = false;
+    for (const [subId, cat] of Object.entries(subMap)) {
+      if (cat.toLowerCase() === target.name.toLowerCase()) {
+        delete subMap[subId];
+        changed = true;
+      }
+    }
+    if (changed) webSaveSubCategories(subMap);
+    return;
+  }
+
+  const db = await getLocalDb();
+  const target = await db.getFirstAsync<CustomCategory>(
+    'SELECT id, name, created_at FROM custom_categories WHERE id = ?',
+    [id]
+  );
+  if (!target) return;
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync('DELETE FROM custom_categories WHERE id = ?', [id]);
+    await db.runAsync(
+      'DELETE FROM subscription_categories WHERE category_name = ? COLLATE NOCASE',
+      [target.name]
+    );
+  });
+}
+
+export async function getSubscriptionCategoryMap(): Promise<Record<string, string>> {
+  if (isWeb) {
+    return webLoadSubCategories();
+  }
+  const db = await getLocalDb();
+  const rows = await db.getAllAsync<{ subscription_id: string; category_name: string }>(
+    'SELECT subscription_id, category_name FROM subscription_categories'
+  );
+  const map: Record<string, string> = {};
+  for (const row of rows) {
+    map[row.subscription_id] = row.category_name;
+  }
+  return map;
+}
+
+export async function setSubscriptionCategory(
+  subscriptionId: string,
+  categoryName: string | null
+): Promise<void> {
+  const cleaned = categoryName?.trim() || null;
+
+  if (isWeb) {
+    const subMap = webLoadSubCategories();
+    if (cleaned) {
+      subMap[subscriptionId] = cleaned;
+    } else {
+      delete subMap[subscriptionId];
+    }
+    webSaveSubCategories(subMap);
+    return;
+  }
+
+  const db = await getLocalDb();
+  if (!cleaned) {
+    await db.runAsync('DELETE FROM subscription_categories WHERE subscription_id = ?', [
+      subscriptionId,
+    ]);
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  await db.runAsync(
+    `INSERT INTO subscription_categories (subscription_id, category_name, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(subscription_id) DO UPDATE SET
+       category_name = excluded.category_name,
+       updated_at = excluded.updated_at`,
+    [subscriptionId, cleaned, nowIso]
+  );
 }

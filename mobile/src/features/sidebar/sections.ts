@@ -1,4 +1,5 @@
 import type { SyncSubscriptionItem, TopicItem } from '../../types';
+import { getFeedLogoUrl } from '../../utils/feedLogo';
 
 export interface SidebarFeed {
   id: string;
@@ -18,61 +19,107 @@ export interface SidebarSection {
 
 /**
  * Builds the sidebar categories and feed hierarchy from local subscriptions,
- * topic metadata, and per-source unread counts.
+ * topic metadata, per-subscription category overrides, and unread counts.
  */
 export function buildSidebarSections(
   topics: TopicItem[],
   selectedTopicIds: string[],
   subscriptions: SyncSubscriptionItem[],
-  unreadBySource: Record<string, number>
+  unreadBySource: Record<string, number>,
+  sourceUrlBySourceId?: Record<string, string>,
+  categoryOverrides?: Record<string, string>
 ): SidebarSection[] {
   const enabledSubs = subscriptions.filter((s) => s.is_enabled && !s.deleted_at);
   const topicById = new Map(topics.map((t) => [t.id, t]));
+  const topicIdByLowerLabel = new Map(
+    topics.map((t) => [t.label.toLowerCase(), t.id])
+  );
 
-  // Preserve topic sort order for selected topics; fall back to any topic referenced by subscriptions
+  // Resolve each subscription's effective bucket: curated topicId OR custom category label
+  const topicBuckets = new Map<string, { feeds: SidebarFeed[]; unread: number }>();
+  const customCategoryMap = new Map<string, { feeds: SidebarFeed[]; unread: number }>();
+
+  for (const sub of enabledSubs) {
+    const unread = unreadBySource[sub.source_id] ?? 0;
+    const feedItem: SidebarFeed = {
+      id: sub.id,
+      sourceId: sub.source_id,
+      name: sub.custom_name || sub.title,
+      unread,
+      iconUrl: getFeedLogoUrl({
+        iconUrl: sub.icon_url,
+        url: sourceUrlBySourceId?.[sub.source_id],
+      }),
+    };
+
+    const override = categoryOverrides?.[sub.id]?.trim();
+    if (override) {
+      const matchedTopicId = topicIdByLowerLabel.get(override.toLowerCase());
+      if (matchedTopicId) {
+        let bucket = topicBuckets.get(matchedTopicId);
+        if (!bucket) {
+          bucket = { feeds: [], unread: 0 };
+          topicBuckets.set(matchedTopicId, bucket);
+        }
+        bucket.feeds.push(feedItem);
+        bucket.unread += unread;
+      } else {
+        let group = customCategoryMap.get(override);
+        if (!group) {
+          group = { feeds: [], unread: 0 };
+          customCategoryMap.set(override, group);
+        }
+        group.feeds.push(feedItem);
+        group.unread += unread;
+      }
+      continue;
+    }
+
+    if (sub.default_topic_id) {
+      let bucket = topicBuckets.get(sub.default_topic_id);
+      if (!bucket) {
+        bucket = { feeds: [], unread: 0 };
+        topicBuckets.set(sub.default_topic_id, bucket);
+      }
+      bucket.feeds.push(feedItem);
+      bucket.unread += unread;
+    } else {
+      let group = customCategoryMap.get('Default');
+      if (!group) {
+        group = { feeds: [], unread: 0 };
+        customCategoryMap.set('Default', group);
+      }
+      group.feeds.push(feedItem);
+      group.unread += unread;
+    }
+  }
+
+  // Order curated topics by sort_order, then any extra topic IDs referenced by subscriptions
   const orderedTopicIds: string[] = [];
   const seenTopics = new Set<string>();
-
   const selectedSet = new Set(selectedTopicIds);
   const sortedTopics = [...topics].sort((a, b) => a.sort_order - b.sort_order);
 
   for (const topic of sortedTopics) {
-    if (selectedSet.size === 0 || selectedSet.has(topic.id)) {
+    if (selectedSet.size === 0 || selectedSet.has(topic.id) || topicBuckets.has(topic.id)) {
       orderedTopicIds.push(topic.id);
       seenTopics.add(topic.id);
     }
   }
-
-  for (const sub of enabledSubs) {
-    if (sub.default_topic_id && !seenTopics.has(sub.default_topic_id)) {
-      orderedTopicIds.push(sub.default_topic_id);
-      seenTopics.add(sub.default_topic_id);
+  for (const topicId of topicBuckets.keys()) {
+    if (!seenTopics.has(topicId)) {
+      orderedTopicIds.push(topicId);
+      seenTopics.add(topicId);
     }
   }
 
   const sections: SidebarSection[] = [];
-  const placedSubIds = new Set<string>();
 
   for (const topicId of orderedTopicIds) {
-    const topicFeeds: SidebarFeed[] = [];
-    let sectionUnread = 0;
+    const bucket = topicBuckets.get(topicId);
+    const topicFeeds = bucket?.feeds ?? [];
+    const sectionUnread = bucket?.unread ?? 0;
 
-    for (const sub of enabledSubs) {
-      if (sub.default_topic_id === topicId) {
-        const unread = unreadBySource[sub.source_id] ?? 0;
-        topicFeeds.push({
-          id: sub.id,
-          sourceId: sub.source_id,
-          name: sub.custom_name || sub.title,
-          unread,
-          iconUrl: sub.icon_url,
-        });
-        sectionUnread += unread;
-        placedSubIds.add(sub.id);
-      }
-    }
-
-    // Show selected topics even if empty, plus any topic with active subscriptions
     if (selectedSet.has(topicId) || topicFeeds.length > 0) {
       const topicMeta = topicById.get(topicId);
       const fallbackLabel = topicId
@@ -90,31 +137,23 @@ export function buildSidebarSections(
     }
   }
 
-  // Group remaining custom/uncategorized subscriptions
-  const customFeeds: SidebarFeed[] = [];
-  let customUnread = 0;
-  for (const sub of enabledSubs) {
-    if (!placedSubIds.has(sub.id)) {
-      const unread = unreadBySource[sub.source_id] ?? 0;
-      customFeeds.push({
-        id: sub.id,
-        sourceId: sub.source_id,
-        name: sub.custom_name || sub.title,
-        unread,
-        iconUrl: sub.icon_url,
-      });
-      customUnread += unread;
-    }
-  }
+  const customCatNames = Array.from(customCategoryMap.keys()).sort((a, b) => {
+    if (a === 'Default') return -1;
+    if (b === 'Default') return 1;
+    return a.localeCompare(b);
+  });
 
-  if (customFeeds.length > 0) {
-    sections.push({
-      key: 'custom',
-      label: 'Custom feeds',
-      topicId: null,
-      feeds: customFeeds,
-      unread: customUnread,
-    });
+  for (const cat of customCatNames) {
+    const group = customCategoryMap.get(cat)!;
+    if (group.feeds.length > 0) {
+      sections.push({
+        key: `custom-${cat.toLowerCase().replace(/\s+/g, '-')}`,
+        label: cat,
+        topicId: null,
+        feeds: group.feeds,
+        unread: group.unread,
+      });
+    }
   }
 
   return sections;

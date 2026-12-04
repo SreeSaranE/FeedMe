@@ -90,6 +90,12 @@ export interface SyncArticleStateItem {
   updated_at: string;
 }
 
+export interface SyncProcessingStatus {
+  is_processing: boolean;
+  pending_feeds: number;
+  pending_articles: number;
+}
+
 export interface SyncResponse {
   server_time: string;
   has_more: boolean;
@@ -97,6 +103,19 @@ export interface SyncResponse {
   subscriptions: SyncSubscriptionItem[];
   articles: SyncArticleItem[];
   article_states: SyncArticleStateItem[];
+  processing?: SyncProcessingStatus;
+}
+
+export interface RefreshSyncResponse {
+  queued_feeds: number;
+  is_processing: boolean;
+  rate_limited?: boolean;
+}
+
+export interface CustomCategory {
+  id: string;
+  name: string;
+  created_at: string;
 }
 
 export interface ApiErrorEnvelope {

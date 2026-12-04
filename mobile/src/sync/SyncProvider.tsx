@@ -131,6 +131,8 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       queryClient.invalidateQueries({ queryKey: ['local-articles'] });
       queryClient.invalidateQueries({ queryKey: ['local-article'] });
+      queryClient.invalidateQueries({ queryKey: ['local-subscriptions'] });
+      queryClient.invalidateQueries({ queryKey: ['local-unread-counts'] });
       queryClient.invalidateQueries({ queryKey: ['subscriptions'] });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Sync failed.';
@@ -146,6 +148,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
       await applyLocalArticleState(articleId, patch);
       queryClient.invalidateQueries({ queryKey: ['local-articles'] });
       queryClient.invalidateQueries({ queryKey: ['local-article', articleId] });
+      queryClient.invalidateQueries({ queryKey: ['local-unread-counts'] });
 
       const net = await NetInfo.fetch();
       if (net.isConnected !== false) {

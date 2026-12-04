@@ -186,7 +186,9 @@ function rowToArticle(row: ArticleRow): Article {
 }
 
 export async function queryLocalArticles(params: {
-  filter: 'all' | 'unread' | 'bookmarked';
+  filter: 'all' | 'unread' | 'bookmarked' | 'read';
+  topicId?: string | null;
+  sourceId?: string | null;
   searchQuery?: string;
   limit?: number;
 }): Promise<Article[]> {
@@ -198,12 +200,28 @@ export async function queryLocalArticles(params: {
         .filter((s) => !s.is_enabled)
         .map((s) => s.source_id)
     );
+    const topicSourceIds = params.topicId
+      ? new Set(
+          Array.from(webSubscriptions.values())
+            .filter((s) => s.is_enabled && !s.deleted_at && s.default_topic_id === params.topicId)
+            .map((s) => s.source_id)
+        )
+      : null;
     const q = params.searchQuery?.trim().toLowerCase() ?? '';
     return Array.from(webArticles.values())
       .filter((a) => {
         if (!a.is_bookmarked && disabledSourceIds.has(a.source_id)) return false;
         if (params.filter === 'unread' && a.is_read) return false;
+        if (params.filter === 'read' && !a.is_read) return false;
         if (params.filter === 'bookmarked' && !a.is_bookmarked) return false;
+        if (params.sourceId && a.source_id !== params.sourceId) return false;
+        if (
+          params.topicId &&
+          a.category !== params.topicId &&
+          !topicSourceIds?.has(a.source_id)
+        ) {
+          return false;
+        }
         if (q) {
           return (
             a.title.toLowerCase().includes(q) ||
@@ -225,8 +243,22 @@ export async function queryLocalArticles(params: {
 
   if (params.filter === 'unread') {
     clauses.push('is_read = 0');
+  } else if (params.filter === 'read') {
+    clauses.push('is_read = 1');
   } else if (params.filter === 'bookmarked') {
     clauses.push('is_bookmarked = 1');
+  }
+
+  if (params.sourceId) {
+    clauses.push('source_id = ?');
+    args.push(params.sourceId);
+  }
+
+  if (params.topicId) {
+    clauses.push(
+      '(category = ? OR EXISTS (SELECT 1 FROM subscriptions s WHERE s.source_id = articles.source_id AND s.default_topic_id = ? AND s.is_enabled = 1 AND s.deleted_at IS NULL))'
+    );
+    args.push(params.topicId, params.topicId);
   }
 
   const trimmed = params.searchQuery?.trim();
@@ -244,6 +276,80 @@ export async function queryLocalArticles(params: {
     args
   );
   return rows.map(rowToArticle);
+}
+
+interface SubscriptionRow {
+  id: string;
+  source_id: string;
+  title: string;
+  custom_name: string | null;
+  icon_url: string | null;
+  default_topic_id: string | null;
+  is_enabled: number;
+  status: string;
+  deleted_at: string | null;
+  updated_at: string;
+}
+
+export async function queryLocalSubscriptions(): Promise<SyncSubscriptionItem[]> {
+  if (isWeb) {
+    return Array.from(webSubscriptions.values())
+      .filter((s) => s.is_enabled && !s.deleted_at)
+      .sort((a, b) => (a.custom_name || a.title).localeCompare(b.custom_name || b.title));
+  }
+
+  const db = await getLocalDb();
+  const rows = await db.getAllAsync<SubscriptionRow>(
+    `SELECT * FROM subscriptions
+     WHERE is_enabled = 1 AND deleted_at IS NULL
+     ORDER BY COALESCE(custom_name, title) COLLATE NOCASE ASC`
+  );
+  return rows.map((row) => ({
+    id: row.id,
+    source_id: row.source_id,
+    title: row.title,
+    custom_name: row.custom_name,
+    icon_url: row.icon_url,
+    default_topic_id: row.default_topic_id,
+    is_enabled: row.is_enabled === 1,
+    status: row.status,
+    deleted_at: row.deleted_at,
+    updated_at: row.updated_at,
+  }));
+}
+
+export async function queryLocalUnreadCountsBySource(): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+
+  if (isWeb) {
+    const disabledSourceIds = new Set(
+      Array.from(webSubscriptions.values())
+        .filter((s) => !s.is_enabled)
+        .map((s) => s.source_id)
+    );
+    for (const art of webArticles.values()) {
+      if (!art.is_read && !disabledSourceIds.has(art.source_id)) {
+        counts[art.source_id] = (counts[art.source_id] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }
+
+  const db = await getLocalDb();
+  const rows = await db.getAllAsync<{ source_id: string; cnt: number }>(
+    `SELECT source_id, COUNT(*) AS cnt
+     FROM articles
+     WHERE is_read = 0
+       AND NOT EXISTS (
+         SELECT 1 FROM subscriptions s
+         WHERE s.source_id = articles.source_id AND s.is_enabled = 0
+       )
+     GROUP BY source_id`
+  );
+  for (const row of rows) {
+    counts[row.source_id] = row.cnt;
+  }
+  return counts;
 }
 
 export async function getLocalArticleById(articleId: string): Promise<Article | null> {

@@ -19,6 +19,7 @@ from app.core.config import get_settings
 from app.core.errors import AppError, register_exception_handlers
 from app.core.logging import configure_logging
 from app.db.session import engine, get_db
+from app.pipeline.coordinator import coordinator
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await coordinator.shutdown()
         await engine.dispose()
         logger.info("Shutdown complete for %s", settings.app_name)
 

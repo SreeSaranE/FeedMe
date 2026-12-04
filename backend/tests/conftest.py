@@ -11,11 +11,23 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.api.v1 import sync as sync_module
 from app.core import auth as auth_module
 from app.core.config import get_settings
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import create_app
+from app.pipeline.coordinator import coordinator
+
+
+@pytest.fixture(autouse=True)
+def _reset_pipeline_coordinator():
+    """Keep background coordinator deterministic and isolated across unit tests."""
+    coordinator.reset(auto_start=False)
+    sync_module._last_refresh_by_user.clear()
+    yield
+    coordinator.reset(auto_start=False)
+    sync_module._last_refresh_by_user.clear()
 
 
 @pytest.fixture(scope="session")

@@ -242,6 +242,12 @@ class Article(Base):
             postgresql_where=text("summary_status IN ('pending', 'failed')"),
         ),
         Index(
+            "idx_articles_source_pending",
+            "source_id",
+            "published_at",
+            postgresql_where=text("summary_status IN ('pending', 'processing', 'failed')"),
+        ),
+        Index(
             "idx_articles_sync_cursor",
             "source_id",
             "updated_at",

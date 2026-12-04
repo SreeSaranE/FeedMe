@@ -1,8 +1,10 @@
+import time
 from datetime import UTC, datetime, timedelta
+from urllib.parse import quote, urljoin, urlparse
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.articles import decode_cursor, encode_cursor
@@ -16,10 +18,38 @@ from app.db.models import (
     UserSubscription,
 )
 from app.db.session import get_db
+from app.pipeline.coordinator import coordinator, identify_sources_needing_work
+from app.pipeline.summarizer import STALE_PROCESSING_MINUTES
 
 router = APIRouter(prefix="/api/v1/sync", tags=["Sync"])
 
 INITIAL_SYNC_LOOKBACK_DAYS = 14
+REFRESH_COOLDOWN_SECONDS = 30.0
+_last_refresh_by_user: dict[str, float] = {}
+
+
+def resolve_feed_icon_url(
+    icon_url: str | None,
+    site_url: str | None,
+    canonical_url: str,
+) -> str | None:
+    """Return explicit icon URL or derive a Google Favicon URL from the feed domain."""
+    base = (site_url or canonical_url or "").strip()
+    if icon_url and icon_url.strip():
+        trimmed = icon_url.strip()
+        if trimmed.startswith(("http://", "https://", "data:")):
+            return trimmed
+        if base:
+            return urljoin(base, trimmed)
+        return trimmed
+    if not base:
+        return None
+    parsed = urlparse(base if "://" in base else f"https://{base}")
+    host = (parsed.hostname or "").lower().strip()
+    if not host or host == "localhost" or host.replace(".", "").isdigit():
+        return None
+    domain = host[4:] if host.startswith("www.") else host
+    return f"https://www.google.com/s2/favicons?domain={quote(domain)}&sz=64"
 
 
 class SyncSubscriptionItem(BaseModel):
@@ -56,6 +86,12 @@ class SyncArticleStateItem(BaseModel):
     updated_at: datetime
 
 
+class SyncProcessingStatus(BaseModel):
+    is_processing: bool = False
+    pending_feeds: int = 0
+    pending_articles: int = 0
+
+
 class SyncResponse(BaseModel):
     server_time: datetime
     has_more: bool
@@ -63,6 +99,13 @@ class SyncResponse(BaseModel):
     subscriptions: list[SyncSubscriptionItem]
     articles: list[SyncArticleItem]
     article_states: list[SyncArticleStateItem]
+    processing: SyncProcessingStatus = SyncProcessingStatus()
+
+
+class RefreshSyncResponse(BaseModel):
+    queued_feeds: int
+    is_processing: bool
+    rate_limited: bool = False
 
 
 @router.get("", response_model=SyncResponse)
@@ -92,7 +135,20 @@ async def incremental_sync(
     sub_rows = list((await db.execute(sub_stmt)).all())
 
     # 2. Summarized articles for user's active enabled subscriptions (keyset paginated)
-    article_cutoff = since_utc or (server_time - timedelta(days=INITIAL_SYNC_LOOKBACK_DAYS))
+    # For newly added or re-enabled subscriptions (UserSubscription.updated_at >= since),
+    # deliver their existing summarized articles from the lookback window immediately.
+    lookback_cutoff = server_time - timedelta(days=INITIAL_SYNC_LOOKBACK_DAYS)
+    if since_utc is not None:
+        article_window = or_(
+            Article.updated_at >= since_utc,
+            and_(
+                UserSubscription.updated_at >= since_utc,
+                Article.updated_at >= lookback_cutoff,
+            ),
+        )
+    else:
+        article_window = Article.updated_at >= lookback_cutoff
+
     art_stmt = (
         select(Article, ArticleSummary, RssSource, UserSubscription)
         .join(ArticleSummary, ArticleSummary.article_id == Article.id)
@@ -109,7 +165,7 @@ async def incremental_sync(
         .where(
             Article.summary_status == "completed",
             ArticleSummary.is_substantive.is_(True),
-            Article.updated_at >= article_cutoff,
+            article_window,
         )
     )
 
@@ -138,6 +194,57 @@ async def incremental_sync(
         state_stmt = state_stmt.where(UserArticleState.updated_at >= since_utc)
     state_rows = list((await db.execute(state_stmt)).scalars().all())
 
+    # 4. Lightweight processing telemetry for user's active enabled feeds
+    active_source_ids = list(
+        (
+            await db.execute(
+                select(UserSubscription.source_id).where(
+                    UserSubscription.user_id == current_user.id,
+                    UserSubscription.deleted_at.is_(None),
+                    UserSubscription.is_enabled.is_(True),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    queued_feeds = coordinator.active_count_for(active_source_ids)
+    pending_articles = 0
+    active_processing_articles = 0
+    if active_source_ids:
+        stale_cutoff = server_time - timedelta(minutes=STALE_PROCESSING_MINUTES)
+        pending_articles = int(
+            (
+                await db.execute(
+                    select(func.count(Article.id)).where(
+                        Article.source_id.in_(active_source_ids),
+                        or_(
+                            (Article.summary_status == "pending")
+                            & or_(
+                                Article.next_retry_at.is_(None),
+                                Article.next_retry_at <= server_time,
+                            ),
+                            (Article.summary_status == "processing")
+                            & (Article.updated_at > stale_cutoff),
+                        ),
+                    )
+                )
+            ).scalar_one()
+        )
+        active_processing_articles = int(
+            (
+                await db.execute(
+                    select(func.count(Article.id)).where(
+                        Article.source_id.in_(active_source_ids),
+                        Article.summary_status == "processing",
+                        Article.updated_at > stale_cutoff,
+                    )
+                )
+            ).scalar_one()
+        )
+
+    is_processing = queued_feeds > 0 or active_processing_articles > 0
+
     return SyncResponse(
         server_time=server_time,
         has_more=has_more,
@@ -148,7 +255,7 @@ async def incremental_sync(
                 source_id=str(sub.source_id),
                 title=src.title,
                 custom_name=sub.custom_name,
-                icon_url=src.icon_url,
+                icon_url=resolve_feed_icon_url(src.icon_url, src.site_url, src.canonical_url),
                 default_topic_id=src.default_topic_id,
                 is_enabled=sub.is_enabled,
                 status=src.status,
@@ -182,4 +289,52 @@ async def incremental_sync(
             )
             for s in state_rows
         ],
+        processing=SyncProcessingStatus(
+            is_processing=is_processing,
+            pending_feeds=queued_feeds,
+            pending_articles=pending_articles,
+        ),
+    )
+
+
+@router.post("/refresh", response_model=RefreshSyncResponse)
+async def trigger_user_feed_refresh(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> RefreshSyncResponse:
+    """Enqueue any unpolled, stale, or pending feeds for the current user (cooldown-guarded)."""
+    active_source_ids = [
+        str(sid)
+        for sid in (
+            await db.execute(
+                select(UserSubscription.source_id).where(
+                    UserSubscription.user_id == current_user.id,
+                    UserSubscription.deleted_at.is_(None),
+                    UserSubscription.is_enabled.is_(True),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    ]
+    if not active_source_ids:
+        return RefreshSyncResponse(queued_feeds=0, is_processing=False)
+
+    now_mono = time.monotonic()
+    last_ts = _last_refresh_by_user.get(current_user.id)
+    if last_ts is not None and (now_mono - last_ts) < REFRESH_COOLDOWN_SECONDS:
+        return RefreshSyncResponse(
+            queued_feeds=0,
+            is_processing=coordinator.is_active_for(active_source_ids),
+            rate_limited=True,
+        )
+
+    _last_refresh_by_user[current_user.id] = now_mono
+    sources_to_queue = await identify_sources_needing_work(db, active_source_ids)
+    await db.commit()
+    queued = coordinator.enqueue_sources(sources_to_queue)
+    return RefreshSyncResponse(
+        queued_feeds=queued,
+        is_processing=coordinator.is_active_for(active_source_ids),
+        rate_limited=False,
     )

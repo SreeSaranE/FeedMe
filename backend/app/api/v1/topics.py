@@ -9,6 +9,11 @@ from app.core.errors import AppError
 from app.db.base import utc_now
 from app.db.models import RssSource, Topic, UserSubscription, UserTopic
 from app.db.session import get_db
+from app.pipeline.coordinator import (
+    cleanup_orphaned_source_articles,
+    coordinator,
+    identify_sources_needing_work,
+)
 
 router = APIRouter(tags=["Topics"])
 
@@ -32,6 +37,7 @@ class UpdateUserTopicsRequest(BaseModel):
 class UpdateUserTopicsResponse(BaseModel):
     selected_topics: list[str]
     added_subscriptions: int
+    queued_feeds: int = 0
 
 
 @router.get("/api/v1/topics", response_model=list[TopicItemResponse])
@@ -111,17 +117,43 @@ async def replace_my_topics(
     existing_ids = {row.topic_id for row in existing_rows}
     new_topic_ids = [tid for tid in requested_ids if tid not in existing_ids]
 
-    # Remove deselected topics
+    # Remove deselected topics and disable their default curated feeds for this user
     requested_set = set(requested_ids)
+    removed_topic_ids: list[str] = []
     for row in existing_rows:
         if row.topic_id not in requested_set:
+            removed_topic_ids.append(row.topic_id)
             await db.delete(row)
+
+    now = utc_now()
+    if removed_topic_ids:
+        removed_rows = (
+            await db.execute(
+                select(UserSubscription, RssSource)
+                .join(RssSource, RssSource.id == UserSubscription.source_id)
+                .where(
+                    UserSubscription.user_id == current_user.id,
+                    UserSubscription.deleted_at.is_(None),
+                    UserSubscription.is_enabled.is_(True),
+                    RssSource.default_topic_id.in_(removed_topic_ids),
+                    RssSource.is_curated.is_(True),
+                    RssSource.is_default_for_topic.is_(True),
+                )
+            )
+        ).all()
+        for sub, source in removed_rows:
+            sub.is_enabled = False
+            sub.updated_at = now
+            source.subscriber_count = max(0, source.subscriber_count - 1)
+            if source.subscriber_count == 0:
+                await cleanup_orphaned_source_articles(db, source)
 
     # Add newly selected topics
     for tid in new_topic_ids:
         db.add(UserTopic(user_id=current_user.id, topic_id=tid))
 
     added_subscriptions = 0
+    activated_source_ids: list[str] = []
     if payload.auto_subscribe_defaults and new_topic_ids:
         current_sub_count = int(
             (
@@ -129,6 +161,7 @@ async def replace_my_topics(
                     select(func.count(UserSubscription.id)).where(
                         UserSubscription.user_id == current_user.id,
                         UserSubscription.deleted_at.is_(None),
+                        UserSubscription.is_enabled.is_(True),
                     )
                 )
             ).scalar_one()
@@ -160,11 +193,13 @@ async def replace_my_topics(
                 .all()
             }
 
-            now = utc_now()
             for source in default_sources:
+                sub = existing_subs.get(source.id)
+                if sub is not None and sub.deleted_at is None and sub.is_enabled:
+                    activated_source_ids.append(str(source.id))
+                    continue
                 if added_subscriptions >= remaining_slots:
                     break
-                sub = existing_subs.get(source.id)
                 if sub is None:
                     db.add(
                         UserSubscription(
@@ -175,15 +210,20 @@ async def replace_my_topics(
                     )
                     source.subscriber_count += 1
                     added_subscriptions += 1
-                elif sub.deleted_at is not None:
+                    activated_source_ids.append(str(source.id))
+                elif sub.deleted_at is not None or not sub.is_enabled:
                     sub.deleted_at = None
                     sub.is_enabled = True
                     sub.updated_at = now
                     source.subscriber_count += 1
                     added_subscriptions += 1
+                    activated_source_ids.append(str(source.id))
 
+    sources_to_queue = await identify_sources_needing_work(db, activated_source_ids)
     await db.commit()
+    queued_feeds = coordinator.enqueue_sources(sources_to_queue)
     return UpdateUserTopicsResponse(
         selected_topics=requested_ids,
         added_subscriptions=added_subscriptions,
+        queued_feeds=queued_feeds,
     )

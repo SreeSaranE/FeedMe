@@ -12,6 +12,11 @@ from app.core.url_safety import hash_url
 from app.db.base import utc_now
 from app.db.models import RssSource, UserSubscription
 from app.db.session import get_db
+from app.pipeline.coordinator import (
+    cleanup_orphaned_source_articles,
+    coordinator,
+    identify_sources_needing_work,
+)
 from app.services.feed_validator import (
     build_opml_xml,
     parse_opml_urls,
@@ -209,9 +214,11 @@ async def subscribe_to_source(
         db.add(sub)
 
     source.subscriber_count += 1
+    sources_to_queue = await identify_sources_needing_work(db, [str(source.id)])
     await db.commit()
     await db.refresh(sub)
     await db.refresh(source)
+    coordinator.enqueue_sources(sources_to_queue)
     return _sub_to_response(sub, source)
 
 
@@ -309,9 +316,11 @@ async def add_custom_feed(
         db.add(sub)
 
     source.subscriber_count += 1
+    sources_to_queue = await identify_sources_needing_work(db, [str(source.id)])
     await db.commit()
     await db.refresh(sub)
     await db.refresh(source)
+    coordinator.enqueue_sources(sources_to_queue)
     return _sub_to_response(sub, source)
 
 
@@ -347,20 +356,31 @@ async def update_subscription(
         raw = updates["custom_name"]
         sub.custom_name = raw.strip() if isinstance(raw, str) and raw.strip() else None
 
+    enabling_source = False
     if "is_enabled" in updates and updates["is_enabled"] is not None:
         new_enabled = bool(updates["is_enabled"])
         if new_enabled != sub.is_enabled:
             sub.is_enabled = new_enabled
             if new_enabled:
                 source.subscriber_count += 1
+                enabling_source = True
             else:
                 source.subscriber_count = max(0, source.subscriber_count - 1)
+                if source.subscriber_count == 0:
+                    await cleanup_orphaned_source_articles(db, source)
 
     if updates:
         sub.updated_at = utc_now()
+        sources_to_queue = (
+            await identify_sources_needing_work(db, [str(source.id)])
+            if enabling_source
+            else []
+        )
         await db.commit()
         await db.refresh(sub)
         await db.refresh(source)
+        if sources_to_queue:
+            coordinator.enqueue_sources(sources_to_queue)
 
     return _sub_to_response(sub, source)
 
@@ -393,6 +413,8 @@ async def delete_subscription(
     sub.is_enabled = False
     sub.deleted_at = now
     sub.updated_at = now
+    if source.subscriber_count == 0:
+        await cleanup_orphaned_source_articles(db, source)
 
     await db.commit()
     return {"status": "deleted"}
@@ -413,6 +435,7 @@ async def import_opml(
     added = 0
     skipped = 0
     invalid: list[str] = []
+    added_source_ids: list[str] = []
 
     for raw_url, custom_title in entries:
         if active_total >= MAX_SUBSCRIPTIONS_PER_USER:
@@ -480,8 +503,11 @@ async def import_opml(
         source.subscriber_count += 1
         active_total += 1
         added += 1
+        added_source_ids.append(str(source.id))
 
+    sources_to_queue = await identify_sources_needing_work(db, added_source_ids)
     await db.commit()
+    coordinator.enqueue_sources(sources_to_queue)
     return ImportOpmlResponse(added=added, skipped=skipped, invalid=invalid)
 
 

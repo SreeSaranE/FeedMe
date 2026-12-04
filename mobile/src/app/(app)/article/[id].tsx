@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -43,7 +43,9 @@ export default function ArticleDetailScreen() {
   const { markArticleState } = useSync();
   const { id } = useLocalSearchParams<{ id: string }>();
 
-  const [optimisticBookmark, setOptimisticBookmark] = useState<boolean | null>(null);
+  const [optimisticBookmark, setOptimisticBookmark] = useState<{ id: string; value: boolean } | null>(null);
+  const [optimisticRead, setOptimisticRead] = useState<{ id: string; value: boolean } | null>(null);
+  const autoReadEligibleRef = useRef<{ articleId: string; eligible: boolean } | null>(null);
 
   const { data: article, isLoading, error, refetch } = useQuery({
     queryKey: ['local-article', id],
@@ -55,33 +57,85 @@ export default function ArticleDetailScreen() {
     enabled: Boolean(id),
   });
 
-  const isBookmarked = optimisticBookmark ?? article?.is_bookmarked ?? false;
+  const articleId = article?.id;
+  const articleIsRead = article?.is_read ?? false;
+  const isBookmarked =
+    (optimisticBookmark && optimisticBookmark.id === articleId
+      ? optimisticBookmark.value
+      : undefined) ??
+    article?.is_bookmarked ??
+    false;
+  const isRead =
+    (optimisticRead && optimisticRead.id === articleId
+      ? optimisticRead.value
+      : undefined) ??
+    articleIsRead;
 
-  // Auto-mark read after 15s of active foreground viewing (offline-safe via outbox)
+  // Auto-mark read after 15s of active foreground viewing (offline-safe via outbox).
+  // Manual read/unread toggles disable auto-mark for the current article visit.
   useEffect(() => {
-    if (!article || article.is_read) return;
-    let active = AppState.currentState === 'active';
-    const sub = AppState.addEventListener('change', (state) => {
-      active = state === 'active';
-    });
-    const timer = setTimeout(() => {
-      if (active) {
-        markArticleState(article.id, { is_read: true }).catch(() => undefined);
-      }
-    }, READ_AFTER_MS);
-    return () => {
+    if (!articleId) return;
+    if (!autoReadEligibleRef.current || autoReadEligibleRef.current.articleId !== articleId) {
+      autoReadEligibleRef.current = { articleId, eligible: !articleIsRead };
+    }
+    if (!autoReadEligibleRef.current.eligible || articleIsRead) return;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const start = () => {
       clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (
+          !autoReadEligibleRef.current ||
+          autoReadEligibleRef.current.articleId !== articleId ||
+          !autoReadEligibleRef.current.eligible
+        ) {
+          return;
+        }
+        autoReadEligibleRef.current.eligible = false;
+        setOptimisticRead({ id: articleId, value: true });
+        markArticleState(articleId, { is_read: true })
+          .catch(() => undefined)
+          .finally(() =>
+            setOptimisticRead((prev) => (prev?.id === articleId ? null : prev))
+          );
+      }, READ_AFTER_MS);
+    };
+    const stop = () => clearTimeout(timer);
+
+    if (AppState.currentState === 'active') start();
+    const sub = AppState.addEventListener('change', (state) => {
+      stop();
+      if (state === 'active') start();
+    });
+    return () => {
+      stop();
       sub.remove();
     };
-  }, [article, markArticleState]);
+  }, [articleId, articleIsRead, markArticleState]);
+
+  const toggleRead = () => {
+    if (!article) return;
+    autoReadEligibleRef.current = { articleId: article.id, eligible: false };
+    const next = !isRead;
+    const targetId = article.id;
+    setOptimisticRead({ id: targetId, value: next });
+    markArticleState(targetId, { is_read: next })
+      .catch(() => undefined)
+      .finally(() =>
+        setOptimisticRead((prev) => (prev?.id === targetId ? null : prev))
+      );
+  };
 
   const toggleBookmark = () => {
     if (!article) return;
     const next = !isBookmarked;
-    setOptimisticBookmark(next);
-    markArticleState(article.id, { is_bookmarked: next })
+    const targetId = article.id;
+    setOptimisticBookmark({ id: targetId, value: next });
+    markArticleState(targetId, { is_bookmarked: next })
       .catch(() => undefined)
-      .finally(() => setOptimisticBookmark(null));
+      .finally(() =>
+        setOptimisticBookmark((prev) => (prev?.id === targetId ? null : prev))
+      );
   };
 
   const handleShare = async () => {
@@ -100,6 +154,20 @@ export default function ArticleDetailScreen() {
           <Ionicons name="arrow-back" size={22} color={colors.text} />
         </Pressable>
         <View style={styles.headerActions}>
+          <Pressable
+            onPress={toggleRead}
+            disabled={!article}
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel={isRead ? 'Mark as unread' : 'Mark as read'}
+            accessibilityState={{ selected: isRead }}
+          >
+            <Ionicons
+              name={isRead ? 'checkmark-done-circle' : 'checkmark-done-circle-outline'}
+              size={22}
+              color={isRead ? colors.accent : colors.text}
+            />
+          </Pressable>
           <Pressable onPress={toggleBookmark} hitSlop={10} accessibilityLabel="Toggle bookmark">
             <Ionicons
               name={isBookmarked ? 'bookmark' : 'bookmark-outline'}

@@ -23,7 +23,7 @@ services:
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
       - key: AI_BASE_URL
-        value: https://api-manager-backend-z4lt.onrender.com/v1
+        value: https://api-manager-backend-y7n5.onrender.com/v1
       - key: AI_MODEL
         value: fast-model
       - key: AI_API_KEY

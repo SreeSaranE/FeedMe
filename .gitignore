@@ -33,6 +33,7 @@ yarn-error.*
 # local env files (hold the Gemini API key)
 .env
 .env*.local
+.env.*
 
 # typescript
 *.tsbuildinfo

@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     supabase_service_role_key: str = "dev-insecure-supabase-service-role-key"
 
     # Centralized AI API Gateway (Backend-only)
-    ai_base_url: str = "https://api-manager-backend-z4lt.onrender.com/v1"
+    ai_base_url: str = "https://api-manager-backend-y7n5.onrender.com/v1"
     ai_model: str = "fast-model"
     ai_api_key: str = "dev-insecure-ai-api-key"
 

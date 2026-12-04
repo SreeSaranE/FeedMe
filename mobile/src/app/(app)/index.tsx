@@ -1,23 +1,26 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
+  Easing,
   FlatList,
+  type LayoutChangeEvent,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
   PanResponder,
-  Pressable,
   RefreshControl,
   StyleSheet,
-  Text,
-  TextInput,
   View,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
 import { useQuery } from '@tanstack/react-query';
 
 import { useAuth } from '../../auth/AuthContext';
 import { ArticleCard } from '../../components/ArticleCard';
 import { EmptyState } from '../../components/EmptyState';
+import { FilterBar } from '../../components/FilterBar';
+import { ActionBar } from '../../components/Header';
 import { Sidebar } from '../../components/sidebar/Sidebar';
 import {
   queryLocalArticles,
@@ -27,11 +30,12 @@ import {
 import { buildSidebarSections } from '../../features/sidebar/sections';
 import { apiClient } from '../../sync/apiClient';
 import { useSync } from '../../sync/SyncProvider';
-import { radius, spacing, type, useTheme } from '../../theme';
+import { spacing, useTheme } from '../../theme';
 import type { Article } from '../../types';
 
-type FeedFilter = 'all' | 'unread' | 'bookmarked';
 type SidebarView = 'home' | 'saved' | 'read';
+
+const SCROLL_DELTA = 6;
 
 export default function FeedHomeScreen() {
   const { colors } = useTheme();
@@ -47,10 +51,51 @@ export default function FeedHomeScreen() {
   const [activeTopicId, setActiveTopicId] = useState<string | null>(null);
   const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
   const [activeSourceName, setActiveSourceName] = useState<string | null>(null);
-
-  const [filter, setFilter] = useState<FeedFilter>('all');
-  const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+
+  // Collapsible search bar: hides on scroll down, reveals on scroll up
+  const [collapsibleHeight, setCollapsibleHeight] = useState(56);
+  const [reveal] = useState(() => new Animated.Value(1));
+  const lastScrollY = useRef(0);
+  const lastContentHeight = useRef(0);
+  const ignoreScrollUntil = useRef(0);
+  const isRevealed = useRef(true);
+
+  const setRevealed = (show: boolean) => {
+    if (isRevealed.current === show) return;
+    isRevealed.current = show;
+    Animated.timing(reveal, {
+      toValue: show ? 1 : 0,
+      duration: 200,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  };
+
+  const resetListPosition = () => {
+    listRef.current?.scrollToOffset({ offset: 0, animated: false });
+    lastScrollY.current = 0;
+    setRevealed(true);
+  };
+
+  const handleScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const y = e.nativeEvent.contentOffset.y;
+    const dy = y - lastScrollY.current;
+    lastScrollY.current = y;
+    if (Date.now() < ignoreScrollUntil.current && y > 0) return;
+    if (y <= 0) setRevealed(true);
+    else if (dy > SCROLL_DELTA && y > collapsibleHeight) setRevealed(false);
+    else if (dy < -SCROLL_DELTA) setRevealed(true);
+  };
+
+  const handleContentSizeChange = (_w: number, h: number) => {
+    if (h < lastContentHeight.current) ignoreScrollUntil.current = Date.now() + 400;
+    lastContentHeight.current = h;
+  };
+
+  const handleCollapsibleLayout = (e: LayoutChangeEvent) => {
+    setCollapsibleHeight(e.nativeEvent.layout.height);
+  };
 
   const trimmedQuery = searchQuery.trim();
 
@@ -83,8 +128,8 @@ export default function FeedHomeScreen() {
     [topics, profile?.selected_topics, localSubscriptions, unreadBySource]
   );
 
-  const effectiveFilter: 'all' | 'unread' | 'bookmarked' | 'read' =
-    view === 'saved' ? 'bookmarked' : view === 'read' ? 'read' : filter;
+  const effectiveFilter: 'unread' | 'bookmarked' | 'read' =
+    view === 'saved' ? 'bookmarked' : view === 'read' ? 'read' : 'unread';
 
   // Offline-first: UI reads strictly from local expo-sqlite (<50ms instant launch)
   const { data: articles = [], isLoading } = useQuery({
@@ -139,17 +184,12 @@ export default function FeedHomeScreen() {
     });
   }, [isSidebarOpen]);
 
-  const resetListPosition = () => {
-    listRef.current?.scrollToOffset({ offset: 0, animated: false });
-  };
-
   const selectHome = () => {
     resetListPosition();
     setView('home');
     setActiveTopicId(null);
     setActiveSourceId(null);
     setActiveSourceName(null);
-    if (filter === 'bookmarked') setFilter('all');
     setIsSidebarOpen(false);
   };
 
@@ -157,7 +197,6 @@ export default function FeedHomeScreen() {
     resetListPosition();
     if (view === 'saved') {
       setView('home');
-      setFilter('all');
     } else {
       setView('saved');
       setActiveTopicId(null);
@@ -171,7 +210,6 @@ export default function FeedHomeScreen() {
     resetListPosition();
     if (view === 'read') {
       setView('home');
-      setFilter('all');
     } else {
       setView('read');
       setActiveTopicId(null);
@@ -187,7 +225,6 @@ export default function FeedHomeScreen() {
     setActiveTopicId(topicId);
     setActiveSourceId(null);
     setActiveSourceName(null);
-    if (filter === 'bookmarked') setFilter('all');
     setIsSidebarOpen(false);
   };
 
@@ -197,7 +234,6 @@ export default function FeedHomeScreen() {
     setActiveTopicId(null);
     setActiveSourceId(sourceId);
     setActiveSourceName(feedName);
-    if (filter === 'bookmarked') setFilter('all');
     setIsSidebarOpen(false);
   };
 
@@ -207,141 +243,111 @@ export default function FeedHomeScreen() {
       ? 'Syncing latest digests...'
       : syncError
         ? 'Sync paused — pull to retry'
-        : null;
+        : '';
+
+  const statusIsError = !isSyncing && (isOffline || Boolean(syncError));
 
   return (
-    <View style={[styles.safe, { backgroundColor: colors.background }]} {...openPanResponder.panHandlers}>
-      <SafeAreaView style={[styles.safe, { backgroundColor: colors.background }]}>
-        <View style={[styles.header, { borderBottomColor: colors.separator }]}>
-          <View style={styles.headerLeft}>
-            <Pressable
-              onPress={() => setIsSidebarOpen(true)}
-              accessibilityRole="button"
-              accessibilityLabel="Open menu"
-              hitSlop={10}
-            >
-              <Ionicons name="menu-outline" size={24} color={colors.text} />
-            </Pressable>
-            <Text style={[type.headline, styles.headerTitle, { color: colors.text }]} numberOfLines={1}>
-              {navbarTitle}
-            </Text>
-          </View>
-          <View style={styles.headerActions}>
-            <Pressable
-              onPress={() => {
-                setSearchOpen((prev) => !prev);
-                if (searchOpen) setSearchQuery('');
-              }}
-              accessibilityLabel="Toggle search"
-              hitSlop={10}
-            >
-              <Ionicons
-                name={searchOpen ? 'close' : 'search-outline'}
-                size={22}
-                color={colors.text}
-              />
-            </Pressable>
-            <Pressable
-              onPress={() => router.push('/feeds')}
-              accessibilityLabel="Manage feeds"
-              hitSlop={10}
-            >
-              <Ionicons name="add-circle-outline" size={22} color={colors.text} />
-            </Pressable>
-            <Pressable
-              onPress={() => router.push('/settings')}
-              accessibilityLabel="Open settings"
-              hitSlop={10}
-            >
-              <Ionicons name="settings-outline" size={22} color={colors.text} />
-            </Pressable>
-          </View>
-        </View>
+    <View
+      style={[styles.safe, { backgroundColor: colors.background }]}
+      {...openPanResponder.panHandlers}
+    >
+      <SafeAreaView
+        style={[styles.safe, { backgroundColor: colors.background }]}
+        edges={['top', 'bottom', 'left', 'right']}
+      >
+        <ActionBar
+          title={navbarTitle}
+          articleCount={articles.length}
+          statusText={statusText}
+          statusIsError={statusIsError}
+          isSyncing={isSyncing}
+          onSyncPress={() => {
+            void syncNow();
+          }}
+          onCustomizePress={() => router.push('/feeds')}
+          onMenuPress={() => setIsSidebarOpen(true)}
+        />
 
-        {statusText ? (
-          <View style={[styles.statusBanner, { backgroundColor: colors.surface }]}>
-            {isSyncing ? <ActivityIndicator size="small" color={colors.accent} /> : null}
-            <Text style={[type.caption, { color: colors.textSecondary }]}>{statusText}</Text>
-          </View>
-        ) : null}
-
-        {searchOpen ? (
-          <View style={[styles.searchRow, { borderBottomColor: colors.separator }]}>
-            <TextInput
-              value={searchQuery}
-              onChangeText={setSearchQuery}
-              placeholder="Search cached summaries..."
-              placeholderTextColor={colors.textTertiary}
-              autoFocus
-              returnKeyType="search"
-              style={[styles.searchInput, { backgroundColor: colors.surface, color: colors.text }]}
+        <View style={styles.listArea}>
+          {isLoading ? (
+            <View style={styles.center}>
+              <ActivityIndicator color={colors.accent} />
+            </View>
+          ) : (
+            <FlatList
+              ref={listRef}
+              data={articles}
+              keyExtractor={(item) => item.id}
+              contentContainerStyle={
+                articles.length === 0
+                  ? [styles.emptyContainer, { paddingTop: collapsibleHeight }]
+                  : [styles.listContent, { paddingTop: collapsibleHeight }]
+              }
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              scrollEventThrottle={16}
+              onScroll={handleScroll}
+              onContentSizeChange={handleContentSizeChange}
+              renderItem={({ item }) => (
+                <ArticleCard
+                  article={item}
+                  onPress={(id) => router.push(`/article/${id}`)}
+                />
+              )}
+              refreshControl={
+                <RefreshControl
+                  refreshing={false}
+                  onRefresh={() => {
+                    void syncNow();
+                  }}
+                  progressViewOffset={collapsibleHeight}
+                  tintColor={colors.textSecondary}
+                  colors={[colors.accent]}
+                />
+              }
+              ListEmptyComponent={
+                <EmptyState
+                  icon={isOffline ? 'cloud-offline-outline' : 'newspaper-outline'}
+                  title={isOffline ? 'No Cached Articles' : 'No Articles Yet'}
+                  message={
+                    isOffline
+                      ? 'Connect to the internet once to download your AI digests.'
+                      : 'Pull down to sync or manage your feed subscriptions.'
+                  }
+                  actionLabel={isOffline ? undefined : 'Sync Now'}
+                  onAction={isOffline ? undefined : () => void syncNow()}
+                />
+              }
             />
-          </View>
-        ) : null}
+          )}
 
-        {view === 'home' ? (
-          <View style={[styles.filterRow, { borderBottomColor: colors.separator }]}>
-            {(['all', 'unread', 'bookmarked'] as FeedFilter[]).map((key) => {
-              const active = filter === key;
-              const label = key === 'all' ? 'All' : key === 'unread' ? 'Unread' : 'Saved';
-              return (
-                <Pressable
-                  key={key}
-                  onPress={() => setFilter(key)}
-                  style={[
-                    styles.filterChip,
-                    { backgroundColor: active ? colors.accent : colors.surface },
-                  ]}
-                >
-                  <Text style={[type.caption, { color: active ? colors.onAccent : colors.text }]}>
-                    {label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        ) : null}
-
-        {isLoading ? (
-          <View style={styles.center}>
-            <ActivityIndicator color={colors.accent} />
-          </View>
-        ) : (
-          <FlatList
-            ref={listRef}
-            data={articles}
-            keyExtractor={(item) => item.id}
-            contentContainerStyle={articles.length === 0 ? styles.emptyContainer : styles.listContent}
-            renderItem={({ item }) => (
-              <ArticleCard
-                article={item}
-                onPress={(id) => router.push(`/article/${id}`)}
-              />
-            )}
-            refreshControl={
-              <RefreshControl
-                refreshing={isSyncing}
-                onRefresh={() => {
-                  void syncNow();
-                }}
-                tintColor={colors.accent}
-              />
-            }
-            ListEmptyComponent={
-              <EmptyState
-                icon={isOffline ? 'cloud-offline-outline' : 'newspaper-outline'}
-                title={isOffline ? 'No Cached Articles' : 'No Articles Yet'}
-                message={
-                  isOffline
-                    ? 'Connect to the internet once to download your AI digests.'
-                    : 'Pull down to sync or manage your feed subscriptions.'
-                }
-                actionLabel={isOffline ? undefined : 'Sync Now'}
-                onAction={isOffline ? undefined : () => void syncNow()}
-              />
-            }
-          />
-        )}
+          <Animated.View
+            onLayout={handleCollapsibleLayout}
+            style={[
+              styles.collapsible,
+              {
+                backgroundColor: colors.background,
+                transform: [
+                  {
+                    translateY: reveal.interpolate({
+                      inputRange: [0, 1],
+                      outputRange: [-collapsibleHeight, 0],
+                    }),
+                  },
+                ],
+              },
+            ]}
+          >
+            <FilterBar
+              searchQuery={searchQuery}
+              onSearchChange={(text) => {
+                setSearchQuery(text);
+                resetListPosition();
+              }}
+            />
+          </Animated.View>
+        </View>
       </SafeAreaView>
 
       <Sidebar
@@ -373,59 +379,15 @@ export default function FeedHomeScreen() {
 
 const styles = StyleSheet.create({
   safe: { flex: 1 },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm + 4,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  headerLeft: {
+  listArea: {
     flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm + 4,
-    marginRight: spacing.sm,
+    overflow: 'hidden',
   },
-  headerTitle: {
-    flexShrink: 1,
-  },
-  headerActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.md,
-  },
-  statusBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.sm,
-    paddingVertical: spacing.xs + 2,
-    paddingHorizontal: spacing.md,
-  },
-  searchRow: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  searchInput: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    borderRadius: radius.md,
-    fontSize: 15,
-  },
-  filterRow: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  filterChip: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs + 2,
-    borderRadius: radius.full,
+  collapsible: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
   },
   listContent: {
     paddingHorizontal: spacing.md,

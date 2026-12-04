@@ -6,11 +6,13 @@ import { Ionicons } from '@expo/vector-icons';
 
 import { useAuth } from '../../auth/AuthContext';
 import { apiClient } from '../../sync/apiClient';
+import { useSync } from '../../sync/SyncProvider';
 import { radius, spacing, type, useTheme } from '../../theme';
 
 export default function FinishOnboardingScreen() {
   const { colors } = useTheme();
   const { setOnboardingCompleted, refreshProfile } = useAuth();
+  const { syncNow } = useSync();
   const params = useLocalSearchParams<{ topics?: string }>();
   const topicIds = params.topics ? params.topics.split(',').filter(Boolean) : [];
 
@@ -26,6 +28,7 @@ export default function FinishOnboardingScreen() {
       }
       await apiClient.updateMe({ onboarding_completed: true });
       await refreshProfile();
+      syncNow().catch(() => undefined);
       setOnboardingCompleted(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save preferences. Please retry.');

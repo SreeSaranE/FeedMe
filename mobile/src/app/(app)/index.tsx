@@ -23,6 +23,7 @@ import { FilterBar } from '../../components/FilterBar';
 import { ActionBar } from '../../components/Header';
 import { Sidebar } from '../../components/sidebar/Sidebar';
 import {
+  getSubscriptionCategoryMap,
   queryLocalArticles,
   queryLocalSubscriptions,
   queryLocalUnreadCountsBySource,
@@ -41,7 +42,8 @@ export default function FeedHomeScreen() {
   const { colors } = useTheme();
   const router = useRouter();
   const { profile } = useAuth();
-  const { isSyncing, isOffline, syncError, syncNow } = useSync();
+  const { isSyncing, isOffline, syncError, syncNotice, processingStatus, refreshAndSync } =
+    useSync();
 
   const listRef = useRef<FlatList<Article>>(null);
   const pendingSettingsRef = useRef(false);
@@ -111,11 +113,31 @@ export default function FeedHomeScreen() {
     staleTime: 0,
   });
 
+  const { data: remoteSubscriptions = [] } = useQuery({
+    queryKey: ['subscriptions'],
+    queryFn: () => apiClient.listSubscriptions(),
+    staleTime: 1000 * 60 * 10,
+  });
+
   const { data: unreadBySource = {} } = useQuery({
     queryKey: ['local-unread-counts'],
     queryFn: () => queryLocalUnreadCountsBySource(),
     staleTime: 0,
   });
+
+  const { data: categoryOverrides = {} } = useQuery({
+    queryKey: ['subscription-categories'],
+    queryFn: () => getSubscriptionCategoryMap(),
+    staleTime: 0,
+  });
+
+  const sourceUrlBySourceId = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const sub of remoteSubscriptions) {
+      map[sub.source.id] = sub.source.site_url || sub.source.canonical_url;
+    }
+    return map;
+  }, [remoteSubscriptions]);
 
   const sections = useMemo(
     () =>
@@ -123,9 +145,18 @@ export default function FeedHomeScreen() {
         topics,
         profile?.selected_topics ?? [],
         localSubscriptions,
-        unreadBySource
+        unreadBySource,
+        sourceUrlBySourceId,
+        categoryOverrides
       ),
-    [topics, profile?.selected_topics, localSubscriptions, unreadBySource]
+    [
+      topics,
+      profile?.selected_topics,
+      localSubscriptions,
+      unreadBySource,
+      sourceUrlBySourceId,
+      categoryOverrides,
+    ]
   );
 
   const effectiveFilter: 'unread' | 'bookmarked' | 'read' =
@@ -237,15 +268,26 @@ export default function FeedHomeScreen() {
     setIsSidebarOpen(false);
   };
 
+  const processingText = processingStatus.is_processing
+    ? processingStatus.pending_feeds > 0
+      ? `Fetching ${processingStatus.pending_feeds} ${processingStatus.pending_feeds === 1 ? 'feed' : 'feeds'}...`
+      : processingStatus.pending_articles > 0
+        ? `Summarizing ${processingStatus.pending_articles} ${processingStatus.pending_articles === 1 ? 'article' : 'articles'}...`
+        : 'Updating feeds...'
+    : '';
+
   const statusText = isOffline
     ? 'Offline — showing cached articles'
     : isSyncing
       ? 'Syncing latest digests...'
-      : syncError
-        ? 'Sync paused — pull to retry'
-        : '';
+      : processingText
+        ? processingText
+        : syncError
+          ? 'Sync paused — pull to retry'
+          : (syncNotice ?? '');
 
-  const statusIsError = !isSyncing && (isOffline || Boolean(syncError));
+  const statusIsError =
+    !isSyncing && !processingStatus.is_processing && (isOffline || Boolean(syncError));
 
   return (
     <View
@@ -261,9 +303,9 @@ export default function FeedHomeScreen() {
           articleCount={articles.length}
           statusText={statusText}
           statusIsError={statusIsError}
-          isSyncing={isSyncing}
+          isSyncing={isSyncing || processingStatus.is_processing}
           onSyncPress={() => {
-            void syncNow();
+            void refreshAndSync();
           }}
           onCustomizePress={() => router.push('/feeds')}
           onMenuPress={() => setIsSidebarOpen(true)}
@@ -299,7 +341,7 @@ export default function FeedHomeScreen() {
                 <RefreshControl
                   refreshing={false}
                   onRefresh={() => {
-                    void syncNow();
+                    void refreshAndSync();
                   }}
                   progressViewOffset={collapsibleHeight}
                   tintColor={colors.textSecondary}
@@ -309,14 +351,22 @@ export default function FeedHomeScreen() {
               ListEmptyComponent={
                 <EmptyState
                   icon={isOffline ? 'cloud-offline-outline' : 'newspaper-outline'}
-                  title={isOffline ? 'No Cached Articles' : 'No Articles Yet'}
+                  title={
+                    isOffline
+                      ? 'No Cached Articles'
+                      : processingStatus.is_processing
+                        ? 'Preparing Your Feed'
+                        : 'No Articles Yet'
+                  }
                   message={
                     isOffline
                       ? 'Connect to the internet once to download your AI digests.'
-                      : 'Pull down to sync or manage your feed subscriptions.'
+                      : processingStatus.is_processing
+                        ? 'Fetching and summarizing your selected feeds. Articles will appear as each feed finishes.'
+                        : 'Pull down to sync or manage your feed subscriptions.'
                   }
                   actionLabel={isOffline ? undefined : 'Sync Now'}
-                  onAction={isOffline ? undefined : () => void syncNow()}
+                  onAction={isOffline ? undefined : () => void refreshAndSync()}
                 />
               }
             />

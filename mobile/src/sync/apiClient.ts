@@ -3,6 +3,7 @@ import type {
   ApiErrorEnvelope,
   Article,
   FeedSource,
+  RefreshSyncResponse,
   SubscriptionItem,
   SyncResponse,
   TopicItem,
@@ -151,13 +152,16 @@ export const apiClient = {
   listTopics: () => request<TopicItem[]>('/api/v1/topics'),
 
   replaceMyTopics: (topicIds: string[], autoSubscribeDefaults = true) =>
-    request<{ selected_topics: string[]; added_subscriptions: number }>('/api/v1/me/topics', {
-      method: 'PUT',
-      body: {
-        topic_ids: topicIds,
-        auto_subscribe_defaults: autoSubscribeDefaults,
-      },
-    }),
+    request<{ selected_topics: string[]; added_subscriptions: number; queued_feeds?: number }>(
+      '/api/v1/me/topics',
+      {
+        method: 'PUT',
+        body: {
+          topic_ids: topicIds,
+          auto_subscribe_defaults: autoSubscribeDefaults,
+        },
+      }
+    ),
 
   listFeedCatalog: (params?: { topic_id?: string; q?: string }) => {
     const qs = new URLSearchParams();
@@ -244,4 +248,10 @@ export const apiClient = {
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<SyncResponse>(`/api/v1/sync${suffix}`, { timeoutMs: 65_000 });
   },
+
+  refreshSync: () =>
+    request<RefreshSyncResponse>('/api/v1/sync/refresh', {
+      method: 'POST',
+      timeoutMs: 30_000,
+    }),
 };

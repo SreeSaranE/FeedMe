@@ -385,8 +385,16 @@ CURATED_TOPICS: tuple[SeedTopic, ...] = (
 )
 
 
-async def seed_catalog(session: AsyncSession) -> tuple[int, int]:
-    """Idempotently upsert all curated topics and RSS sources.
+async def seed_catalog(
+    session: AsyncSession,
+    *,
+    topics_catalog: tuple[SeedTopic, ...] = CURATED_TOPICS,
+) -> tuple[int, int]:
+    """Idempotently upsert all curated topics and RSS sources in FK-safe order.
+
+    Topics are flushed to the database before RSS sources are validated and
+    inserted so PostgreSQL foreign key constraints are always satisfied within
+    the same atomic transaction.
 
     Returns `(topics_upserted, feeds_upserted)`.
     """
@@ -398,9 +406,14 @@ async def seed_catalog(session: AsyncSession) -> tuple[int, int]:
     }
 
     topics_count = 0
-    feeds_count = 0
+    seen_topic_ids: set[str] = set()
 
-    for sort_idx, topic_spec in enumerate(CURATED_TOPICS):
+    # Pass 1: Upsert all curated topics first
+    for sort_idx, topic_spec in enumerate(topics_catalog):
+        if topic_spec.id in seen_topic_ids:
+            raise ValueError(f"Duplicate topic id in catalog seed: '{topic_spec.id}'")
+        seen_topic_ids.add(topic_spec.id)
+
         topic = existing_topics.get(topic_spec.id)
         if topic is None:
             topic = Topic(
@@ -421,6 +434,24 @@ async def seed_catalog(session: AsyncSession) -> tuple[int, int]:
             topic.is_active = True
         topics_count += 1
 
+    # Flush topics so parent rows exist in DB before inserting child rss_sources
+    await session.flush()
+
+    # Validate all referenced topic IDs exist in the topics table
+    persisted_topic_ids = set((await session.execute(select(Topic.id))).scalars().all())
+    missing_refs: list[str] = []
+    for topic_spec in topics_catalog:
+        if topic_spec.feeds and topic_spec.id not in persisted_topic_ids:
+            missing_refs.append(topic_spec.id)
+    if missing_refs:
+        missing_str = ", ".join(sorted(set(missing_refs)))
+        raise ValueError(
+            f"Cannot seed RSS sources: referenced topic IDs do not exist in 'topics': {missing_str}"
+        )
+
+    # Pass 2: Upsert all curated RSS sources referencing verified topics
+    feeds_count = 0
+    for topic_spec in topics_catalog:
         for feed_spec in topic_spec.feeds:
             canon = canonicalize_url(feed_spec.url)
             u_hash = hash_url(canon)

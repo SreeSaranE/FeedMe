@@ -229,6 +229,7 @@ async def test_retention_cleanup_prunes_old_unbookmarked_only(
     client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
+    await seed_catalog(db_session)
     user_id = str(uuid4())
     db_session.add(UserProfile(id=user_id, email="keep@example.com"))
     src, old_unbookmarked = await _make_source_and_article(

@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.feeds import custom_feed_rate_limiter
 from app.core.url_safety import canonicalize_url, validate_external_url
 from app.db.models import RssSource, Topic
-from app.db.seed import seed_catalog
+from app.db.seed import SeedFeed, SeedTopic, seed_catalog
 
 _SAMPLE_RSS = b"""<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
@@ -59,6 +59,30 @@ async def test_seed_catalog_is_idempotent(db_session: AsyncSession) -> None:
     sources = (await db_session.execute(select(RssSource))).scalars().all()
     assert len(topics) == 16
     assert len(sources) == f1
+
+    topic_ids = {t.id for t in topics}
+    assert all(s.default_topic_id in topic_ids for s in sources)
+
+
+async def test_seed_catalog_rejects_duplicate_topic_ids(db_session: AsyncSession) -> None:
+    dup_catalog = (
+        SeedTopic(
+            id="dup-topic",
+            label="Dup 1",
+            icon="sparkles",
+            relevance_hint="Hint",
+            feeds=(SeedFeed("Feed 1", "https://example.com/rss"),),
+        ),
+        SeedTopic(
+            id="dup-topic",
+            label="Dup 2",
+            icon="sparkles",
+            relevance_hint="Hint",
+            feeds=(),
+        ),
+    )
+    with pytest.raises(ValueError, match="Duplicate topic id"):
+        await seed_catalog(db_session, topics_catalog=dup_catalog)
 
 
 async def test_topics_and_auto_subscribe_defaults(

@@ -29,6 +29,7 @@ export default function SignUpScreen() {
   const [info, setInfo] = useState<string | null>(null);
 
   const handleSignUp = async () => {
+    if (submitting) return;
     if (!email.trim() || password.length < 8) {
       setError('Enter a valid email and a password of at least 8 characters.');
       return;

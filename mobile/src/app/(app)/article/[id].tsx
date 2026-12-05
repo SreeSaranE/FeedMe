@@ -168,14 +168,26 @@ export default function ArticleDetailScreen() {
               color={isRead ? colors.accent : colors.text}
             />
           </Pressable>
-          <Pressable onPress={toggleBookmark} hitSlop={10} accessibilityLabel="Toggle bookmark">
+          <Pressable
+            onPress={toggleBookmark}
+            disabled={!article}
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel="Toggle bookmark"
+          >
             <Ionicons
               name={isBookmarked ? 'bookmark' : 'bookmark-outline'}
               size={22}
               color={isBookmarked ? colors.accent : colors.text}
             />
           </Pressable>
-          <Pressable onPress={handleShare} hitSlop={10} accessibilityLabel="Share article">
+          <Pressable
+            onPress={handleShare}
+            disabled={!article}
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel="Share article"
+          >
             <Ionicons name="share-outline" size={22} color={colors.text} />
           </Pressable>
         </View>
@@ -197,7 +209,7 @@ export default function ArticleDetailScreen() {
         />
       ) : (
         <ScrollView contentContainerStyle={styles.content}>
-          {article.image_url ? (
+          {article.image_url && isSafeHttpUrl(article.image_url) ? (
             <Image
               source={{ uri: article.image_url }}
               style={[styles.hero, { backgroundColor: colors.surface }]}

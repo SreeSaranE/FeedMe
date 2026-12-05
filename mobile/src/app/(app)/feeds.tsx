@@ -64,6 +64,7 @@ export default function ManageFeedsScreen() {
   const [optimisticEnabled, setOptimisticEnabled] = useState<Record<string, boolean>>({});
   const isMountedRef = useRef(true);
   const syncNowRef = useRef(syncNow);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     syncNowRef.current = syncNow;
@@ -73,6 +74,10 @@ export default function ManageFeedsScreen() {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -280,6 +285,7 @@ export default function ManageFeedsScreen() {
       resetAddForm();
       setShowAdd(false);
       invalidateAllFeedData();
+      refreshProfile().catch(() => undefined);
       syncNow().catch(() => undefined);
     },
     onError: (err) => {
@@ -398,7 +404,14 @@ export default function ManageFeedsScreen() {
     },
     onSuccess: () => {
       invalidateAllFeedData();
+      refreshProfile().catch(() => undefined);
       syncNow().catch(() => undefined);
+    },
+    onError: (err) => {
+      Alert.alert(
+        'Remove Failed',
+        err instanceof Error ? err.message : 'Unable to remove feed.'
+      );
     },
   });
 
@@ -465,6 +478,12 @@ export default function ManageFeedsScreen() {
     onSuccess: () => {
       invalidateAllFeedData();
     },
+    onError: (err) => {
+      Alert.alert(
+        'Delete Failed',
+        err instanceof Error ? err.message : 'Unable to delete category.'
+      );
+    },
   });
 
   // Mutations: Curated Topics
@@ -513,8 +532,14 @@ export default function ManageFeedsScreen() {
   const copyFeedUrl = async (id: string, url: string) => {
     await Clipboard.setStringAsync(url);
     setCopiedId(id);
-    setTimeout(() => {
-      setCopiedId((prev) => (prev === id ? null : prev));
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      if (isMountedRef.current) {
+        setCopiedId((prev) => (prev === id ? null : prev));
+      }
     }, 2000);
     if (Platform.OS === 'android') {
       ToastAndroid.show('Feed URL copied', ToastAndroid.SHORT);

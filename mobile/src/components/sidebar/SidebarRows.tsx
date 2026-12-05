@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { View, Text, StyleSheet, Pressable } from 'react-native';
+import React, { useMemo, useState } from 'react';
+import { View, Text, StyleSheet, Pressable, Animated } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image } from 'expo-image';
 import { useTheme, spacing, radius, type } from '../../theme';
@@ -12,6 +12,7 @@ export interface SidebarRowProps {
   active?: boolean;
   disabled?: boolean;
   indented?: boolean;
+  grouped?: boolean;
   onPress: () => void;
   accessibilityLabel?: string;
 }
@@ -24,34 +25,42 @@ export const SidebarRow: React.FC<SidebarRowProps> = ({
   active = false,
   disabled = false,
   indented = false,
+  grouped = false,
   onPress,
   accessibilityLabel,
 }) => {
   const { colors } = useTheme();
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
 
-  const showLogo = Boolean(logoUrl && failedUrl !== logoUrl);
+  const imageSource = useMemo(() => (logoUrl ? { uri: logoUrl } : undefined), [logoUrl]);
+  const showLogo = Boolean(imageSource && failedUrl !== logoUrl);
+  const activeBackground = grouped ? colors.separator : colors.surface;
+  const rowA11yLabel =
+    accessibilityLabel ??
+    (badge != null && badge > 0 && !disabled ? `${label}, ${badge} unread` : label);
 
   return (
     <Pressable
       style={({ pressed }) => [
         styles.row,
-        indented && styles.indentedRow,
-        active && { backgroundColor: colors.surface },
+        indented && (grouped ? styles.groupedIndentedRow : styles.indentedRow),
+        grouped && styles.groupedRow,
+        active && { backgroundColor: activeBackground },
         disabled && styles.disabledRow,
         pressed && !disabled && styles.pressedRow,
       ]}
       onPress={disabled ? undefined : onPress}
       disabled={disabled}
       accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel ?? label}
+      accessibilityLabel={rowA11yLabel}
       accessibilityState={{ selected: active, disabled }}
     >
-      {showLogo ? (
+      {showLogo && imageSource ? (
         <Image
-          source={{ uri: logoUrl! }}
+          source={imageSource}
           style={styles.rowLogo}
           contentFit="contain"
+          cachePolicy="memory-disk"
           transition={100}
           onError={() => setFailedUrl(logoUrl ?? null)}
         />
@@ -89,6 +98,7 @@ export interface SectionHeaderProps {
   active: boolean;
   expanded: boolean;
   hasFeeds: boolean;
+  expandProgress?: Animated.Value;
   onSelect?: () => void;
   onToggleExpand: () => void;
 }
@@ -100,24 +110,33 @@ export const SectionHeader: React.FC<SectionHeaderProps> = ({
   active,
   expanded,
   hasFeeds,
+  expandProgress,
   onSelect,
   onToggleExpand,
 }) => {
   const { colors } = useTheme();
-  const isSelectable = topicId !== null;
+  const isSelectable = Boolean(onSelect);
+  const activeBackground = expanded ? colors.separator : colors.surface;
+  const chevronRotate = expandProgress?.interpolate({
+    inputRange: [0, 1],
+    outputRange: ['0deg', '180deg'],
+  });
 
   return (
     <View style={styles.sectionHeaderContainer}>
       <Pressable
         style={({ pressed }) => [
           styles.sectionLabelButton,
-          active && { backgroundColor: colors.surface },
+          active && { backgroundColor: activeBackground },
           pressed && styles.pressedRow,
         ]}
         onPress={isSelectable ? onSelect : onToggleExpand}
         accessibilityRole="button"
-        accessibilityLabel={label}
-        accessibilityState={{ selected: active }}
+        accessibilityLabel={unread > 0 ? `${label}, ${unread} unread` : label}
+        accessibilityState={{
+          selected: active,
+          ...(!isSelectable ? { expanded } : {}),
+        }}
       >
         <Text
           style={[
@@ -154,11 +173,21 @@ export const SectionHeader: React.FC<SectionHeaderProps> = ({
           accessibilityLabel={expanded ? `Collapse ${label}` : `Expand ${label}`}
           accessibilityState={{ expanded }}
         >
-          <Ionicons
-            name={expanded ? 'chevron-up' : 'chevron-down'}
-            size={18}
-            color={colors.textSecondary}
-          />
+          {chevronRotate ? (
+            <Animated.View style={{ transform: [{ rotate: chevronRotate }] }}>
+              <Ionicons
+                name="chevron-down"
+                size={18}
+                color={colors.textSecondary}
+              />
+            </Animated.View>
+          ) : (
+            <Ionicons
+              name={expanded ? 'chevron-up' : 'chevron-down'}
+              size={18}
+              color={colors.textSecondary}
+            />
+          )}
         </Pressable>
       ) : null}
     </View>
@@ -177,6 +206,14 @@ const styles = StyleSheet.create({
   },
   indentedRow: {
     paddingLeft: spacing.xl + spacing.sm,
+  },
+  groupedRow: {
+    marginHorizontal: spacing.xs,
+    paddingRight: spacing.md - spacing.xs,
+    borderRadius: radius.sm,
+  },
+  groupedIndentedRow: {
+    paddingLeft: spacing.xl,
   },
   disabledRow: {
     opacity: 0.4,
@@ -202,8 +239,6 @@ const styles = StyleSheet.create({
   sectionHeaderContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginHorizontal: spacing.sm,
-    marginVertical: 2,
     minHeight: 44,
   },
   sectionLabelButton: {

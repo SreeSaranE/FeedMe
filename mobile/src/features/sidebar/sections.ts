@@ -37,7 +37,21 @@ export function buildSidebarSections(
 
   // Resolve each subscription's effective bucket: curated topicId OR custom category label
   const topicBuckets = new Map<string, { feeds: SidebarFeed[]; unread: number }>();
-  const customCategoryMap = new Map<string, { feeds: SidebarFeed[]; unread: number }>();
+  const customCategoryMap = new Map<
+    string,
+    { label: string; feeds: SidebarFeed[]; unread: number }
+  >();
+
+  const addCustomFeed = (label: string, feed: SidebarFeed, unread: number) => {
+    const key = label.toLowerCase();
+    let group = customCategoryMap.get(key);
+    if (!group) {
+      group = { label, feeds: [], unread: 0 };
+      customCategoryMap.set(key, group);
+    }
+    group.feeds.push(feed);
+    group.unread += unread;
+  };
 
   for (const sub of enabledSubs) {
     const unread = unreadBySource[sub.source_id] ?? 0;
@@ -64,13 +78,7 @@ export function buildSidebarSections(
         bucket.feeds.push(feedItem);
         bucket.unread += unread;
       } else {
-        let group = customCategoryMap.get(override);
-        if (!group) {
-          group = { feeds: [], unread: 0 };
-          customCategoryMap.set(override, group);
-        }
-        group.feeds.push(feedItem);
-        group.unread += unread;
+        addCustomFeed(override, feedItem, unread);
       }
       continue;
     }
@@ -84,13 +92,7 @@ export function buildSidebarSections(
       bucket.feeds.push(feedItem);
       bucket.unread += unread;
     } else {
-      let group = customCategoryMap.get('Default');
-      if (!group) {
-        group = { feeds: [], unread: 0 };
-        customCategoryMap.set('Default', group);
-      }
-      group.feeds.push(feedItem);
-      group.unread += unread;
+      addCustomFeed('Default', feedItem, unread);
     }
   }
 
@@ -137,18 +139,17 @@ export function buildSidebarSections(
     }
   }
 
-  const customCatNames = Array.from(customCategoryMap.keys()).sort((a, b) => {
-    if (a === 'Default') return -1;
-    if (b === 'Default') return 1;
-    return a.localeCompare(b);
+  const customGroups = Array.from(customCategoryMap.entries()).sort(([, a], [, b]) => {
+    if (a.label.toLowerCase() === 'default') return -1;
+    if (b.label.toLowerCase() === 'default') return 1;
+    return a.label.localeCompare(b.label);
   });
 
-  for (const cat of customCatNames) {
-    const group = customCategoryMap.get(cat)!;
+  for (const [lowerKey, group] of customGroups) {
     if (group.feeds.length > 0) {
       sections.push({
-        key: `custom-${cat.toLowerCase().replace(/\s+/g, '-')}`,
-        label: cat,
+        key: `custom-${encodeURIComponent(lowerKey)}`,
+        label: group.label,
         topicId: null,
         feeds: group.feeds,
         unread: group.unread,
@@ -165,10 +166,10 @@ export function buildSidebarSections(
  */
 export function sectionHasActive(
   section: SidebarSection,
-  activeTopicId: string | null,
+  activeCategoryKey: string | null,
   activeSourceId: string | null
 ): boolean {
-  if (section.topicId !== null && section.topicId === activeTopicId) {
+  if (activeCategoryKey !== null && section.key === activeCategoryKey) {
     return true;
   }
   if (activeSourceId !== null) {

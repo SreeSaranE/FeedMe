@@ -14,9 +14,9 @@ interface ArticleCardProps {
 
 const ArticleCardBase: React.FC<ArticleCardProps> = ({ article, onPress }) => {
   const { colors } = useTheme();
-  const [imgError, setImgError] = useState(false);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
 
-  const showImage = Boolean(article.image_url && !imgError);
+  const showImage = Boolean(article.image_url && failedUrl !== article.image_url);
   const dateText = formatRelativeDate(article.published_at);
   const metaText = [dateText, article.source_name].filter(Boolean).join(' · ');
 
@@ -57,7 +57,7 @@ const ArticleCardBase: React.FC<ArticleCardProps> = ({ article, onPress }) => {
           contentFit="cover"
           transition={100}
           cachePolicy="memory-disk"
-          onError={() => setImgError(true)}
+          onError={() => setFailedUrl(article.image_url ?? null)}
         />
       ) : null}
     </Pressable>

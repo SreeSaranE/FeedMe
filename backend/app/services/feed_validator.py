@@ -9,7 +9,12 @@ import feedparser
 import httpx
 
 from app.core.errors import AppError
-from app.core.url_safety import canonicalize_url, safe_fetch_bytes, validate_external_url
+from app.core.url_safety import (
+    canonicalize_url,
+    safe_fetch_bytes,
+    sanitize_http_url,
+    validate_external_url,
+)
 
 _ALTERNATE_LINK_RE = re.compile(
     r"<link\b[^>]*\brel=[\"'][^\"']*\balternate\b[^\"']*[\"'][^>]*>",
@@ -58,14 +63,17 @@ def _parse_feed_sync(raw_bytes: bytes, final_url: str) -> ValidatedFeed | None:
     if not title:
         title = urlparse(final_url).hostname or "Custom Feed"
 
-    site_url = (feed_meta.get("link") or "").strip() or None
-    icon_url: str | None = None
+    raw_site_url = (feed_meta.get("link") or "").strip() or None
+    site_url = sanitize_http_url(raw_site_url, base_url=final_url)
+
+    raw_icon_url: str | None = None
     if isinstance(feed_meta.get("icon"), str) and feed_meta["icon"].strip():
-        icon_url = feed_meta["icon"].strip()
+        raw_icon_url = feed_meta["icon"].strip()
     elif isinstance(feed_meta.get("image"), dict):
         href = feed_meta["image"].get("href") or feed_meta["image"].get("url")
         if isinstance(href, str) and href.strip():
-            icon_url = href.strip()
+            raw_icon_url = href.strip()
+    icon_url = sanitize_http_url(raw_icon_url, base_url=site_url or final_url)
 
     return ValidatedFeed(
         canonical_url=canonicalize_url(final_url),
@@ -82,7 +90,7 @@ async def validate_and_discover_feed(
 ) -> ValidatedFeed:
     """Fetch and validate an RSS/Atom feed URL, with HTML alternate-link discovery."""
     try:
-        validate_external_url(url)
+        await asyncio.to_thread(validate_external_url, url)
     except ValueError as exc:
         raise AppError(
             status_code=400,
@@ -121,7 +129,7 @@ async def validate_and_discover_feed(
         discovered = _discover_alternate_feed_url(html_text, result.final_url)
         if discovered:
             try:
-                validate_external_url(discovered)
+                await asyncio.to_thread(validate_external_url, discovered)
                 sub_res = await safe_fetch_bytes(discovered, client=client, timeout_seconds=15.0)
             except (ValueError, AppError, httpx.HTTPError):
                 sub_res = None
@@ -162,7 +170,8 @@ def parse_opml_urls(opml_xml: str, *, max_urls: int = 50) -> list[tuple[str, str
         if xml_url in seen:
             continue
         seen.add(xml_url)
-        title = (outline.attrib.get("title") or outline.attrib.get("text") or "").strip() or None
+        raw_title = (outline.attrib.get("title") or outline.attrib.get("text") or "").strip()
+        title = raw_title[:160] or None
         extracted.append((xml_url, title))
         if len(extracted) >= max_urls:
             break

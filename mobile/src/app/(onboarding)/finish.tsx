@@ -27,8 +27,8 @@ export default function FinishOnboardingScreen() {
         await apiClient.replaceMyTopics(topicIds, true);
       }
       await apiClient.updateMe({ onboarding_completed: true });
-      await refreshProfile();
       syncNow().catch(() => undefined);
+      await refreshProfile();
       setOnboardingCompleted(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save preferences. Please retry.');

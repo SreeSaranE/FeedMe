@@ -153,6 +153,9 @@ async function initSchema(db: SQLiteType.SQLiteDatabase): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_local_articles_flags
       ON articles (is_read, is_bookmarked);
 
+    CREATE INDEX IF NOT EXISTS idx_local_articles_source
+      ON articles (source_id);
+
     CREATE TABLE IF NOT EXISTS subscriptions (
       id TEXT PRIMARY KEY NOT NULL,
       source_id TEXT NOT NULL,
@@ -165,6 +168,9 @@ async function initSchema(db: SQLiteType.SQLiteDatabase): Promise<void> {
       deleted_at TEXT,
       updated_at TEXT NOT NULL
     );
+
+    CREATE INDEX IF NOT EXISTS idx_local_subscriptions_source
+      ON subscriptions (source_id, is_enabled);
 
     CREATE TABLE IF NOT EXISTS sync_meta (
       key TEXT PRIMARY KEY NOT NULL,
@@ -203,7 +209,10 @@ export async function getLocalDb(): Promise<SQLiteType.SQLiteDatabase> {
       const db = await SQLite.openDatabaseAsync('feedme.db');
       await initSchema(db);
       return db;
-    })();
+    })().catch((err) => {
+      dbPromise = null;
+      throw err;
+    });
   }
   return dbPromise;
 }
@@ -314,8 +323,11 @@ export async function queryLocalArticles(params: {
 
   const trimmed = params.searchQuery?.trim();
   if (trimmed) {
-    const pattern = `%${trimmed}%`;
-    clauses.push('(title LIKE ? OR significance LIKE ? OR source_name LIKE ?)');
+    const escaped = trimmed.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+    const pattern = `%${escaped}%`;
+    clauses.push(
+      "(title LIKE ? ESCAPE '\\' OR significance LIKE ? ESCAPE '\\' OR source_name LIKE ? ESCAPE '\\')"
+    );
     args.push(pattern, pattern, pattern);
   }
 
@@ -461,7 +473,9 @@ export async function upsertSyncDelta(delta: SyncResponse, saveCursor: boolean):
         is_bookmarked: existing?.is_bookmarked ?? false,
       });
     }
+    const pendingOutboxArticleIds = new Set(webOutbox.map((row) => row.article_id));
     for (const st of delta.article_states) {
+      if (pendingOutboxArticleIds.has(st.article_id)) continue;
       const existing = webArticles.get(st.article_id);
       if (existing) {
         webArticles.set(st.article_id, {
@@ -553,7 +567,10 @@ export async function upsertSyncDelta(delta: SyncResponse, saveCursor: boolean):
       await db.runAsync(
         `UPDATE articles
          SET is_read = ?, is_bookmarked = ?
-         WHERE id = ?`,
+         WHERE id = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM sync_outbox o WHERE o.article_id = articles.id
+           )`,
         [st.is_read ? 1 : 0, st.is_bookmarked ? 1 : 0, st.article_id]
       );
     }
@@ -654,6 +671,29 @@ export async function deleteOutboxIds(ids: string[]): Promise<void> {
   const db = await getLocalDb();
   const placeholders = ids.map(() => '?').join(',');
   await db.runAsync(`DELETE FROM sync_outbox WHERE id IN (${placeholders})`, ids);
+}
+
+export async function pruneOldLocalArticles(retentionDays: number): Promise<void> {
+  const days = Math.max(7, Math.min(90, Math.floor(retentionDays)));
+  const cutoffIso = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+
+  if (isWeb) {
+    for (const [id, art] of webArticles.entries()) {
+      if (!art.is_bookmarked && art.published_at < cutoffIso) {
+        webArticles.delete(id);
+      }
+    }
+    return;
+  }
+
+  const db = await getLocalDb();
+  await db.runAsync(
+    `DELETE FROM articles
+     WHERE is_bookmarked = 0
+       AND published_at < ?
+       AND NOT EXISTS (SELECT 1 FROM sync_outbox o WHERE o.article_id = articles.id)`,
+    [cutoffIso]
+  );
 }
 
 export async function clearLocalDatabase(): Promise<void> {

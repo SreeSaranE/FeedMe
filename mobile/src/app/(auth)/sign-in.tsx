@@ -28,6 +28,7 @@ export default function SignInScreen() {
   const [error, setError] = useState<string | null>(null);
 
   const handleEmailSignIn = async () => {
+    if (submitting) return;
     if (!email.trim() || !password) {
       setError('Enter both email and password.');
       return;
@@ -44,6 +45,7 @@ export default function SignInScreen() {
   };
 
   const handleGoogle = async () => {
+    if (submitting) return;
     setSubmitting(true);
     setError(null);
     try {

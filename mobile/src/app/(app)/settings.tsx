@@ -18,6 +18,7 @@ import { useQueryClient } from '@tanstack/react-query';
 
 import { useAuth } from '../../auth/AuthContext';
 import { apiClient } from '../../sync/apiClient';
+import { useSync } from '../../sync/SyncProvider';
 import { radius, spacing, type, useTheme } from '../../theme';
 
 const MAX_OPML_BYTES = 500_000;
@@ -26,7 +27,8 @@ export default function SettingsScreen() {
   const { colors } = useTheme();
   const router = useRouter();
   const queryClient = useQueryClient();
-  const { user, profile, signOut, deleteAccount } = useAuth();
+  const { user, profile, refreshProfile, signOut, deleteAccount } = useAuth();
+  const { syncNow } = useSync();
 
   const [busy, setBusy] = useState(false);
 
@@ -57,6 +59,9 @@ export default function SettingsScreen() {
       }
       const result = await apiClient.importOpml(xml);
       queryClient.invalidateQueries({ queryKey: ['subscriptions'] });
+      queryClient.invalidateQueries({ queryKey: ['local-subscriptions'] });
+      refreshProfile().catch(() => undefined);
+      syncNow().catch(() => undefined);
       Alert.alert(
         'OPML Import Complete',
         `Added: ${result.added}\nSkipped: ${result.skipped}\nInvalid: ${result.invalid.length}`
@@ -158,7 +163,19 @@ export default function SettingsScreen() {
         {busy ? <ActivityIndicator color={colors.accent} style={{ marginTop: spacing.sm }} /> : null}
 
         <Pressable
-          onPress={() => signOut().catch(() => undefined)}
+          onPress={async () => {
+            setBusy(true);
+            try {
+              await signOut();
+            } catch (err) {
+              Alert.alert(
+                'Sign Out Failed',
+                err instanceof Error ? err.message : 'Unable to sign out right now.'
+              );
+            } finally {
+              setBusy(false);
+            }
+          }}
           disabled={busy}
           style={[styles.actionButton, { backgroundColor: colors.card }]}
         >

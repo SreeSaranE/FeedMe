@@ -59,39 +59,42 @@ export const fonts = {
   }),
 };
 
+const webWeight = <T extends '400' | '500' | '600' | '700'>(weight: T) =>
+  Platform.OS === 'web' ? { fontWeight: weight } : {};
+
 export const type = {
   title: {
     fontFamily: fonts.bold,
     fontSize: 28,
-    fontWeight: '700' as const,
+    ...webWeight('700'),
     letterSpacing: -0.5,
   },
   headline: {
     fontFamily: fonts.semiBold,
     fontSize: 18,
-    fontWeight: '600' as const,
+    ...webWeight('600'),
     lineHeight: 24,
   },
   rowTitle: {
     fontFamily: fonts.semiBold,
     fontSize: 16,
-    fontWeight: '600' as const,
+    ...webWeight('600'),
     lineHeight: 22,
   },
   body: {
     fontFamily: fonts.regular,
     fontSize: 15,
-    fontWeight: '400' as const,
+    ...webWeight('400'),
     lineHeight: 22,
   },
   label: {
     fontFamily: fonts.medium,
     fontSize: 15,
-    fontWeight: '500' as const,
+    ...webWeight('500'),
   },
   caption: {
     fontFamily: fonts.regular,
     fontSize: 13,
-    fontWeight: '400' as const,
+    ...webWeight('400'),
   },
 };

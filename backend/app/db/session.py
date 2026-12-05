@@ -1,5 +1,6 @@
 import ssl
 from collections.abc import AsyncGenerator
+from pathlib import Path
 from typing import Any
 
 import certifi
@@ -11,6 +12,8 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.core.config import get_settings
+
+_BUNDLED_SUPABASE_CA = Path(__file__).resolve().parents[2] / "certs" / "prod-ca-2021.crt"
 
 
 def _build_ssl_context(ca_cert: str | None = None) -> ssl.SSLContext:
@@ -40,9 +43,13 @@ def build_engine(database_url: str | None = None) -> AsyncEngine:
     if url.startswith("sqlite"):
         engine_kwargs.pop("pool_recycle", None)
     else:
-        if settings.database_ssl or "supabase" in url:
-            connect_args["ssl"] = _build_ssl_context(settings.database_ssl_ca_cert)
-        if settings.database_pooler:
+        is_supabase = "supabase" in url
+        if settings.database_ssl or is_supabase:
+            ca_cert = settings.database_ssl_ca_cert
+            if not ca_cert and is_supabase and _BUNDLED_SUPABASE_CA.is_file():
+                ca_cert = str(_BUNDLED_SUPABASE_CA)
+            connect_args["ssl"] = _build_ssl_context(ca_cert)
+        if settings.database_pooler or "pooler.supabase.com" in url:
             # Required for Supabase Supavisor transaction pooling (port 6543)
             connect_args["statement_cache_size"] = 0
             connect_args["prepared_statement_cache_size"] = 0

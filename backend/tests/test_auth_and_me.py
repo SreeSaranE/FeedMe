@@ -204,3 +204,56 @@ async def test_delete_me_rolls_back_db_if_supabase_admin_api_fails(
         await db_session.execute(select(UserProfile).where(UserProfile.id == user_id))
     ).scalar_one_or_none()
     assert still_there is not None
+
+
+@respx.mock
+async def test_delete_me_cleans_up_orphaned_source_articles(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_jwks,
+) -> None:
+    from app.core.url_safety import canonicalize_url, hash_url
+    from app.db.base import utc_now
+    from app.db.models import Article, RssSource, UserSubscription
+
+    settings = get_settings()
+    user_id = str(uuid4())
+    headers = {"Authorization": f"Bearer {mock_jwks(user_id=user_id)}"}
+    assert (await client.get("/api/v1/me", headers=headers)).status_code == 200
+
+    src_url = canonicalize_url("https://orphan-on-delete.example.com/rss")
+    source = RssSource(
+        canonical_url=src_url,
+        url_hash=hash_url(src_url),
+        title="Solo Feed",
+        subscriber_count=1,
+    )
+    db_session.add(source)
+    await db_session.flush()
+    db_session.add(UserSubscription(user_id=user_id, source_id=source.id, is_enabled=True))
+
+    art_url = canonicalize_url("https://orphan-on-delete.example.com/1")
+    art = Article(
+        source_id=source.id,
+        canonical_url=art_url,
+        url_hash=hash_url(art_url),
+        title="Orphan Candidate",
+        published_at=utc_now(),
+        summary_status="completed",
+    )
+    db_session.add(art)
+    await db_session.commit()
+
+    respx.delete(f"{settings.supabase_url}/auth/v1/admin/users/{user_id}").mock(
+        return_value=httpx.Response(200, json={})
+    )
+
+    resp = await client.delete("/api/v1/me", headers=headers)
+    assert resp.status_code == 200
+
+    await db_session.refresh(source)
+    assert source.subscriber_count == 0
+    remaining_art = (
+        await db_session.execute(select(Article).where(Article.id == art.id))
+    ).scalar_one_or_none()
+    assert remaining_art is None

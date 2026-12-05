@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
@@ -37,6 +37,8 @@ import type { Article } from '../../types';
 type SidebarView = 'home' | 'saved' | 'read';
 
 const SCROLL_DELTA = 6;
+const SEARCH_DEBOUNCE_MS = 180;
+const SIDEBAR_EDGE_PX = 36;
 
 export default function FeedHomeScreen() {
   const { colors } = useTheme();
@@ -54,6 +56,17 @@ export default function FeedHomeScreen() {
   const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
   const [activeSourceName, setActiveSourceName] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [isManualRefreshing, setIsManualRefreshing] = useState(false);
+
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    const timer = setTimeout(
+      () => setDebouncedQuery(trimmed),
+      trimmed ? SEARCH_DEBOUNCE_MS : 0
+    );
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
 
   // Collapsible search bar: hides on scroll down, reveals on scroll up
   const [collapsibleHeight, setCollapsibleHeight] = useState(56);
@@ -99,8 +112,6 @@ export default function FeedHomeScreen() {
     setCollapsibleHeight(e.nativeEvent.layout.height);
   };
 
-  const trimmedQuery = searchQuery.trim();
-
   const { data: topics = [] } = useQuery({
     queryKey: ['topics'],
     queryFn: () => apiClient.listTopics(),
@@ -111,12 +122,6 @@ export default function FeedHomeScreen() {
     queryKey: ['local-subscriptions'],
     queryFn: () => queryLocalSubscriptions(),
     staleTime: 0,
-  });
-
-  const { data: remoteSubscriptions = [] } = useQuery({
-    queryKey: ['subscriptions'],
-    queryFn: () => apiClient.listSubscriptions(),
-    staleTime: 1000 * 60 * 10,
   });
 
   const { data: unreadBySource = {} } = useQuery({
@@ -131,14 +136,6 @@ export default function FeedHomeScreen() {
     staleTime: 0,
   });
 
-  const sourceUrlBySourceId = useMemo(() => {
-    const map: Record<string, string> = {};
-    for (const sub of remoteSubscriptions) {
-      map[sub.source.id] = sub.source.site_url || sub.source.canonical_url;
-    }
-    return map;
-  }, [remoteSubscriptions]);
-
   const sections = useMemo(
     () =>
       buildSidebarSections(
@@ -146,7 +143,7 @@ export default function FeedHomeScreen() {
         profile?.selected_topics ?? [],
         localSubscriptions,
         unreadBySource,
-        sourceUrlBySourceId,
+        undefined,
         categoryOverrides
       ),
     [
@@ -154,7 +151,6 @@ export default function FeedHomeScreen() {
       profile?.selected_topics,
       localSubscriptions,
       unreadBySource,
-      sourceUrlBySourceId,
       categoryOverrides,
     ]
   );
@@ -169,18 +165,41 @@ export default function FeedHomeScreen() {
       effectiveFilter,
       activeTopicId,
       activeSourceId,
-      trimmedQuery,
+      debouncedQuery,
     ],
     queryFn: () =>
       queryLocalArticles({
         filter: effectiveFilter,
         topicId: view === 'home' ? activeTopicId : null,
         sourceId: view === 'home' ? activeSourceId : null,
-        searchQuery: trimmedQuery,
+        searchQuery: debouncedQuery,
         limit: 250,
       }),
     staleTime: 0,
   });
+
+  const handleOpenArticle = useCallback(
+    (id: string) => {
+      router.push(`/article/${id}`);
+    },
+    [router]
+  );
+
+  const renderArticleItem = useCallback(
+    ({ item }: { item: Article }) => (
+      <ArticleCard article={item} onPress={handleOpenArticle} />
+    ),
+    [handleOpenArticle]
+  );
+
+  const handlePullRefresh = useCallback(async () => {
+    setIsManualRefreshing(true);
+    try {
+      await refreshAndSync();
+    } finally {
+      setIsManualRefreshing(false);
+    }
+  }, [refreshAndSync]);
 
   const navbarTitle = useMemo(() => {
     if (view === 'saved') return 'Bookmarks';
@@ -196,7 +215,7 @@ export default function FeedHomeScreen() {
     return 'FeedMe';
   }, [view, activeSourceId, activeSourceName, activeTopicId, sections, topics]);
 
-  // Swiping left-to-right across the feed screen opens the sidebar
+  // Swiping left-to-right from the left screen edge opens the sidebar
   const openPanResponder = useMemo(() => {
     return PanResponder.create({
       onStartShouldSetPanResponder: () => false,
@@ -205,6 +224,7 @@ export default function FeedHomeScreen() {
       onMoveShouldSetPanResponder: (_, gestureState) => {
         if (isSidebarOpen) return false;
         return (
+          gestureState.x0 <= SIDEBAR_EDGE_PX &&
           gestureState.dx > 20 &&
           Math.abs(gestureState.dx) > Math.abs(gestureState.dy) * 1.5
         );
@@ -331,17 +351,12 @@ export default function FeedHomeScreen() {
               scrollEventThrottle={16}
               onScroll={handleScroll}
               onContentSizeChange={handleContentSizeChange}
-              renderItem={({ item }) => (
-                <ArticleCard
-                  article={item}
-                  onPress={(id) => router.push(`/article/${id}`)}
-                />
-              )}
+              renderItem={renderArticleItem}
               refreshControl={
                 <RefreshControl
-                  refreshing={false}
+                  refreshing={isManualRefreshing}
                   onRefresh={() => {
-                    void refreshAndSync();
+                    void handlePullRefresh();
                   }}
                   progressViewOffset={collapsibleHeight}
                   tintColor={colors.textSecondary}

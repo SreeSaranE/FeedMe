@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from dataclasses import dataclass
 from functools import lru_cache
@@ -103,7 +104,7 @@ async def get_current_user(
             code="UNAUTHORIZED",
             message="Missing Bearer authentication token.",
         )
-    return verify_supabase_jwt(credentials.credentials)
+    return await asyncio.to_thread(verify_supabase_jwt, credentials.credentials)
 
 
 async def delete_supabase_auth_user(user_id: str) -> None:

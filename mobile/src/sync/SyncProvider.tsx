@@ -8,10 +8,11 @@ import {
   applyLocalArticleState,
   deleteOutboxIds,
   getSyncMeta,
+  pruneOldLocalArticles,
   readOutbox,
   upsertSyncDelta,
 } from '../db/database';
-import type { SyncProcessingStatus } from '../types';
+import type { Article, SyncArticleStateItem, SyncProcessingStatus } from '../types';
 import { ApiError, apiClient, type ArticleStateUpdate } from './apiClient';
 
 const IDLE_PROCESSING: SyncProcessingStatus = {
@@ -63,7 +64,8 @@ function isPermanentClientError(err: unknown): boolean {
 }
 
 export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { session } = useAuth();
+  const { session, profile } = useAuth();
+  const userId = session?.user?.id ?? null;
   const queryClient = useQueryClient();
 
   const [isSyncing, setIsSyncing] = useState(false);
@@ -79,6 +81,20 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const outboxQueuedRef = useRef(false);
   const lastAttemptRef = useRef(0);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoSyncOnStartRef = useRef(profile?.auto_sync_on_start ?? true);
+  const retentionDaysRef = useRef(profile?.retention_days ?? 45);
+  const activeUserIdRef = useRef<string | null>(userId);
+
+  useEffect(() => {
+    activeUserIdRef.current = userId;
+  }, [userId]);
+
+  useEffect(() => {
+    if (profile) {
+      autoSyncOnStartRef.current = profile.auto_sync_on_start;
+      retentionDaysRef.current = profile.retention_days;
+    }
+  }, [profile]);
 
   const appStateRef = useRef<AppStateStatus>(
     (AppState.currentState as AppStateStatus | null | undefined) ?? 'active'
@@ -174,8 +190,24 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
             await deleteOutboxIds(rows.map((r) => r.id));
           } catch (err) {
             if (isPermanentClientError(err)) {
-              // Drop permanently invalid 4xx batch so delta sync is never wedged
-              await deleteOutboxIds(rows.map((r) => r.id));
+              if (rows.length === 1) {
+                // Drop permanently invalid single 4xx row so delta sync is never wedged
+                await deleteOutboxIds([rows[0].id]);
+                continue;
+              }
+              // Isolate which row(s) caused the 4xx instead of dropping valid entries in the batch
+              for (let i = 0; i < rows.length; i += 1) {
+                try {
+                  await apiClient.batchArticleStates([updates[i]], rows[i].idempotency_key);
+                  await deleteOutboxIds([rows[i].id]);
+                } catch (singleErr) {
+                  if (isPermanentClientError(singleErr)) {
+                    await deleteOutboxIds([rows[i].id]);
+                    continue;
+                  }
+                  throw singleErr;
+                }
+              }
               continue;
             }
             throw err;
@@ -189,7 +221,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const runSync = useCallback(
     async (opts?: { silent?: boolean }): Promise<SyncRunOutcome> => {
-      if (!session) {
+      if (!userId) {
         return { articlesReceived: 0, isProcessing: false, failed: false };
       }
       if (inFlightRef.current) {
@@ -216,11 +248,16 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       setSyncError(null);
 
+      const syncUserId = userId;
       let latestProcessing: SyncProcessingStatus = IDLE_PROCESSING;
       let totalArticlesReceived = 0;
+      let totalSubscriptionsReceived = 0;
 
       try {
         await flushOutbox();
+        if (activeUserIdRef.current !== syncUserId) {
+          return { articlesReceived: 0, isProcessing: false, failed: false };
+        }
 
         const rawSince = (await getSyncMeta('last_sync_cursor')) ?? undefined;
         // Apply small overlap during active ingestion polls to avoid MVCC commit-visibility gaps
@@ -229,28 +266,53 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
           : rawSince;
         let cursor: string | undefined;
         let syncAnchorTime: string | null = null;
+        const collectedArticleStates: SyncArticleStateItem[] = [];
 
         for (let page = 0; page < MAX_DELTA_PAGES_PER_SYNC; page += 1) {
           const delta = await apiClient.syncDelta({ since, cursor, limit: 50 });
+          if (activeUserIdRef.current !== syncUserId) {
+            return { articlesReceived: 0, isProcessing: false, failed: false };
+          }
           totalArticlesReceived += delta.articles.length;
+          totalSubscriptionsReceived += delta.subscriptions.length;
           if (syncAnchorTime === null) {
             syncAnchorTime = delta.server_time;
           }
           if (delta.processing) {
             latestProcessing = delta.processing;
           }
+          if (delta.article_states.length > 0) {
+            collectedArticleStates.push(...delta.article_states);
+          }
           const isLastPage =
             !delta.has_more || !delta.next_cursor || page === MAX_DELTA_PAGES_PER_SYNC - 1;
           await upsertSyncDelta(
-            isLastPage && syncAnchorTime ? { ...delta, server_time: syncAnchorTime } : delta,
+            isLastPage
+              ? {
+                  ...delta,
+                  server_time: syncAnchorTime ?? delta.server_time,
+                  article_states: collectedArticleStates,
+                }
+              : {
+                  ...delta,
+                  article_states: [],
+                },
             isLastPage
           );
           if (isLastPage) break;
           cursor = delta.next_cursor ?? undefined;
         }
 
+        if (activeUserIdRef.current !== syncUserId) {
+          return { articlesReceived: 0, isProcessing: false, failed: false };
+        }
+
         if (syncAnchorTime) {
           setLastSyncedAt(syncAnchorTime);
+        }
+
+        if (!opts?.silent) {
+          await pruneOldLocalArticles(retentionDaysRef.current).catch(() => undefined);
         }
 
         setProcessingStatus(latestProcessing);
@@ -259,7 +321,9 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
         queryClient.invalidateQueries({ queryKey: ['local-article'] });
         queryClient.invalidateQueries({ queryKey: ['local-subscriptions'] });
         queryClient.invalidateQueries({ queryKey: ['local-unread-counts'] });
-        queryClient.invalidateQueries({ queryKey: ['subscriptions'] });
+        if (!opts?.silent || totalSubscriptionsReceived > 0) {
+          queryClient.invalidateQueries({ queryKey: ['subscriptions'] });
+        }
 
         if (latestProcessing.is_processing) {
           scheduleNextPoll();
@@ -292,7 +356,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
     },
-    [session, flushOutbox, queryClient, scheduleNextPoll, stopPolling, clearNotice]
+    [userId, flushOutbox, queryClient, scheduleNextPoll, stopPolling, clearNotice]
   );
 
   useEffect(() => {
@@ -306,7 +370,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [runSync, stopPolling]);
 
   const refreshAndSync = useCallback(async () => {
-    if (!session) return;
+    if (!userId) return;
     const net = await NetInfo.fetch();
     if (net.isConnected === false) {
       setIsOffline(true);
@@ -334,11 +398,14 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     ) {
       showNotice('All feeds are up to date');
     }
-  }, [session, runSync, stopPolling, clearNotice, showNotice]);
+  }, [userId, runSync, stopPolling, clearNotice, showNotice]);
 
   const markArticleState = useCallback(
     async (articleId: string, patch: { is_read?: boolean; is_bookmarked?: boolean }) => {
       await applyLocalArticleState(articleId, patch);
+      queryClient.setQueryData<Article | null>(['local-article', articleId], (prev) =>
+        prev ? { ...prev, ...patch } : prev
+      );
       queryClient.invalidateQueries({ queryKey: ['local-articles'] });
       queryClient.invalidateQueries({ queryKey: ['local-article', articleId] });
       queryClient.invalidateQueries({ queryKey: ['local-unread-counts'] });
@@ -351,9 +418,9 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [flushOutbox, queryClient]
   );
 
-  // Trigger initial sync when authenticated
+  // Trigger initial sync when authenticated user changes (not on hourly JWT refreshes)
   useEffect(() => {
-    if (!session) {
+    if (!userId) {
       stopPolling();
       return;
     }
@@ -362,7 +429,10 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
       .then((cursor) => {
         if (!active) return;
         if (cursor) setLastSyncedAt(cursor);
-        return syncNow();
+        if (autoSyncOnStartRef.current) {
+          return syncNow();
+        }
+        return undefined;
       })
       .catch(() => undefined);
     return () => {
@@ -373,7 +443,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
         noticeTimerRef.current = null;
       }
     };
-  }, [session, syncNow, stopPolling]);
+  }, [userId, syncNow, stopPolling]);
 
   // Listen to NetInfo reconnect transitions
   useEffect(() => {
@@ -383,13 +453,13 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIsOffline(offline);
       if (offline) {
         stopPolling();
-      } else if (wasOffline && session) {
+      } else if (wasOffline && userId) {
         syncNow().catch(() => undefined);
       }
       wasOffline = offline;
     });
     return () => unsubscribe();
-  }, [session, syncNow, stopPolling]);
+  }, [userId, syncNow, stopPolling]);
 
   // Trigger throttled delta sync on foreground resume; pause polling in background
   useEffect(() => {
@@ -400,17 +470,17 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return;
       }
       if (
-        session &&
+        userId &&
         Date.now() - lastAttemptRef.current >= FOREGROUND_SYNC_THROTTLE_MS
       ) {
         syncNow().catch(() => undefined);
       }
     });
     return () => sub.remove();
-  }, [session, syncNow, stopPolling]);
+  }, [userId, syncNow, stopPolling]);
 
-  const effectiveProcessingStatus = session ? processingStatus : IDLE_PROCESSING;
-  const effectiveSyncNotice = session ? syncNotice : null;
+  const effectiveProcessingStatus = userId ? processingStatus : IDLE_PROCESSING;
+  const effectiveSyncNotice = userId ? syncNotice : null;
 
   const value = useMemo<SyncContextValue>(
     () => ({

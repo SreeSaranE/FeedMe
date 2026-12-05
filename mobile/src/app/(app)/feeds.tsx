@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -35,6 +35,7 @@ import {
 } from '../../db/database';
 import { apiClient } from '../../sync/apiClient';
 import { useSync } from '../../sync/SyncProvider';
+import { createFeedToggleQueue, type FeedToggleQueue } from '../../features/feeds/toggleQueue';
 import { radius, spacing, type, useTheme } from '../../theme';
 import type { CustomCategory, SubscriptionItem, TopicItem } from '../../types';
 import { getFeedLogoUrl } from '../../utils/feedLogo';
@@ -60,6 +61,25 @@ export default function ManageFeedsScreen() {
   const { syncNow } = useSync();
 
   const [activeTab, setActiveTab] = useState<TabKey>('feeds');
+  const [optimisticEnabled, setOptimisticEnabled] = useState<Record<string, boolean>>({});
+  const isMountedRef = useRef(true);
+  const syncNowRef = useRef(syncNow);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    syncNowRef.current = syncNow;
+  }, [syncNow]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Add Feed form state
   const [showAdd, setShowAdd] = useState(false);
@@ -154,10 +174,21 @@ export default function ManageFeedsScreen() {
     return list;
   }, [topics, customCategories, categoryOverrides]);
 
+  const effectiveSubscriptions = useMemo(
+    () =>
+      subscriptions.map((sub) => {
+        const override = optimisticEnabled[sub.subscription_id];
+        return override === undefined || override === sub.is_enabled
+          ? sub
+          : { ...sub, is_enabled: override };
+      }),
+    [subscriptions, optimisticEnabled]
+  );
+
   // Group subscriptions by their effective category
   const groupedFeeds = useMemo(() => {
     const map = new Map<string, SubscriptionItem[]>();
-    for (const sub of subscriptions) {
+    for (const sub of effectiveSubscriptions) {
       const cat = getEffectiveCategory(sub);
       const list = map.get(cat) ?? [];
       list.push(sub);
@@ -175,7 +206,7 @@ export default function ManageFeedsScreen() {
       ),
     }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subscriptions, categoryOverrides, topicLabelById]);
+  }, [effectiveSubscriptions, categoryOverrides, topicLabelById]);
 
   const invalidateAllFeedData = () => {
     queryClient.invalidateQueries({ queryKey: ['subscriptions'] });
@@ -254,6 +285,7 @@ export default function ManageFeedsScreen() {
       resetAddForm();
       setShowAdd(false);
       invalidateAllFeedData();
+      refreshProfile().catch(() => undefined);
       syncNow().catch(() => undefined);
     },
     onError: (err) => {
@@ -309,14 +341,61 @@ export default function ManageFeedsScreen() {
     },
   });
 
-  const toggleMutation = useMutation({
-    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
-      apiClient.updateSubscription(id, { is_enabled: enabled }),
-    onSuccess: () => {
-      invalidateAllFeedData();
-      syncNow().catch(() => undefined);
+  const toggleQueueRef = useRef<FeedToggleQueue | null>(null);
+
+  const handleToggleFeed = useCallback(
+    (sub: SubscriptionItem, enabled: boolean) => {
+      if (toggleQueueRef.current === null) {
+        toggleQueueRef.current = createFeedToggleQueue<SubscriptionItem>({
+          updateRemote: (id, nextEnabled) =>
+            apiClient.updateSubscription(id, { is_enabled: nextEnabled }),
+          getResultEnabled: (updated) => updated.is_enabled,
+          onOptimisticChange: (id, nextEnabled) => {
+            if (!isMountedRef.current) return;
+            setOptimisticEnabled((prev) => {
+              if (nextEnabled === undefined) {
+                if (!(id in prev)) return prev;
+                const next = { ...prev };
+                delete next[id];
+                return next;
+              }
+              if (prev[id] === nextEnabled) return prev;
+              return { ...prev, [id]: nextEnabled };
+            });
+          },
+          onConfirmed: (id, updated, isSettled) => {
+            queryClient.setQueryData<SubscriptionItem[]>(['subscriptions'], (prev) =>
+              prev?.map((item) => (item.subscription_id === id ? updated : item))
+            );
+            if (isSettled) {
+              syncNowRef.current().catch(() => undefined);
+            }
+          },
+          onReverted: (id, confirmedEnabled, err) => {
+            queryClient.setQueryData<SubscriptionItem[]>(['subscriptions'], (prev) =>
+              prev?.map((item) =>
+                item.subscription_id === id && item.is_enabled !== confirmedEnabled
+                  ? { ...item, is_enabled: confirmedEnabled }
+                  : item
+              )
+            );
+            Alert.alert(
+              'Update Failed',
+              err instanceof Error ? err.message : 'Unable to update feed status.'
+            );
+          },
+        });
+      }
+
+      const serverSub = subscriptions.find((item) => item.subscription_id === sub.subscription_id);
+      toggleQueueRef.current.toggle(
+        sub.subscription_id,
+        enabled,
+        serverSub?.is_enabled ?? sub.is_enabled
+      );
     },
-  });
+    [queryClient, subscriptions]
+  );
 
   const deleteFeedMutation = useMutation({
     mutationFn: async (id: string) => {
@@ -325,7 +404,14 @@ export default function ManageFeedsScreen() {
     },
     onSuccess: () => {
       invalidateAllFeedData();
+      refreshProfile().catch(() => undefined);
       syncNow().catch(() => undefined);
+    },
+    onError: (err) => {
+      Alert.alert(
+        'Remove Failed',
+        err instanceof Error ? err.message : 'Unable to remove feed.'
+      );
     },
   });
 
@@ -392,6 +478,12 @@ export default function ManageFeedsScreen() {
     onSuccess: () => {
       invalidateAllFeedData();
     },
+    onError: (err) => {
+      Alert.alert(
+        'Delete Failed',
+        err instanceof Error ? err.message : 'Unable to delete category.'
+      );
+    },
   });
 
   // Mutations: Curated Topics
@@ -440,8 +532,14 @@ export default function ManageFeedsScreen() {
   const copyFeedUrl = async (id: string, url: string) => {
     await Clipboard.setStringAsync(url);
     setCopiedId(id);
-    setTimeout(() => {
-      setCopiedId((prev) => (prev === id ? null : prev));
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      if (isMountedRef.current) {
+        setCopiedId((prev) => (prev === id ? null : prev));
+      }
     }, 2000);
     if (Platform.OS === 'android') {
       ToastAndroid.show('Feed URL copied', ToastAndroid.SHORT);
@@ -483,7 +581,7 @@ export default function ManageFeedsScreen() {
     ]);
   };
 
-  const enabledCount = subscriptions.filter((s) => s.is_enabled).length;
+  const enabledCount = effectiveSubscriptions.filter((s) => s.is_enabled).length;
 
   const inputStyle = [
     type.body,
@@ -733,9 +831,7 @@ export default function ManageFeedsScreen() {
                             </Pressable>
                             <Switch
                               value={sub.is_enabled}
-                              onValueChange={(enabled) =>
-                                toggleMutation.mutate({ id: sub.subscription_id, enabled })
-                              }
+                              onValueChange={(enabled) => handleToggleFeed(sub, enabled)}
                               trackColor={{ false: colors.separator, true: colors.accent }}
                             />
                             <Pressable

@@ -57,7 +57,7 @@ async def _run_pipeline_in_background(*, summarize: bool = True) -> None:
 async def trigger_process_feeds(
     background_tasks: BackgroundTasks,
     wait: bool = Query(default=False),
-    summarize: bool = Query(default=False),
+    summarize: bool | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> JSONResponse:
     """Trigger a bounded RSS feed polling (+ optional AI summarization) batch."""
@@ -66,6 +66,8 @@ async def trigger_process_feeds(
             status_code=200,
             content={"status": "skipped", "reason": "already_running"},
         )
+
+    should_summarize = (not wait) if summarize is None else summarize
 
     if wait:
         poll_res = await run_feed_poll_batch(db)
@@ -77,7 +79,7 @@ async def trigger_process_feeds(
         }
         if poll_res.reason:
             body["reason"] = poll_res.reason
-        if summarize and poll_res.status != "skipped":
+        if should_summarize and poll_res.status != "skipped":
             ai_res = await run_ai_summarization_batch(db)
             body["summarization"] = {
                 "status": ai_res.status,
@@ -88,8 +90,7 @@ async def trigger_process_feeds(
             }
         return JSONResponse(status_code=200, content=body)
 
-    # Background cron runs always execute both feed polling and AI summarization
-    background_tasks.add_task(_run_pipeline_in_background, summarize=True)
+    background_tasks.add_task(_run_pipeline_in_background, summarize=should_summarize)
     return JSONResponse(status_code=202, content={"status": "accepted"})
 
 

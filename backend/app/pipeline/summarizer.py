@@ -15,7 +15,7 @@ from openai import (
     PermissionDeniedError,
     RateLimitError,
 )
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -165,15 +165,27 @@ def _backoff_minutes(retry_count: int) -> int:
 
 async def _today_summaries_used(db: AsyncSession) -> int:
     today_start = utc_now().replace(hour=0, minute=0, second=0, microsecond=0)
-    total = (
-        await db.execute(
-            select(func.coalesce(func.sum(ProcessingJob.summaries_generated), 0)).where(
-                ProcessingJob.job_type == "ai_summarize_batch",
-                ProcessingJob.started_at >= today_start,
+    job_total = int(
+        (
+            await db.execute(
+                select(func.coalesce(func.sum(ProcessingJob.summaries_generated), 0)).where(
+                    ProcessingJob.job_type == "ai_summarize_batch",
+                    ProcessingJob.started_at >= today_start,
+                )
             )
-        )
-    ).scalar_one()
-    return int(total)
+        ).scalar_one()
+    )
+    summary_total = int(
+        (
+            await db.execute(
+                select(func.count(ArticleSummary.article_id)).where(
+                    ArticleSummary.created_at >= today_start,
+                    ~ArticleSummary.model_used.like("%:reused"),
+                )
+            )
+        ).scalar_one()
+    )
+    return max(job_total, summary_total)
 
 
 async def _find_syndicated_summary(
@@ -249,6 +261,37 @@ async def _claim_pending_articles(
     return claimed
 
 
+async def _article_exists(db: AsyncSession, article_id: str) -> bool:
+    row_id = (
+        await db.execute(select(Article.id).where(Article.id == article_id))
+    ).scalar_one_or_none()
+    return row_id is not None
+
+
+async def _update_article_if_present(
+    db: AsyncSession,
+    article_id: str,
+    *,
+    summary: ArticleSummary | None = None,
+    **values: Any,
+) -> bool:
+    """Apply an article status update (and optional summary) only if the row still exists."""
+    res = await db.execute(
+        update(Article)
+        .where(Article.id == article_id)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    if (res.rowcount or 0) == 0:
+        await db.commit()
+        logger.info("Article %s deleted during summarization; skipping update", article_id)
+        return False
+    if summary is not None:
+        db.add(summary)
+    await db.commit()
+    return True
+
+
 async def _release_unprocessed_claims(
     db: AsyncSession,
     remaining_rows: list[tuple[Article, RssSource]],
@@ -256,10 +299,13 @@ async def _release_unprocessed_claims(
     """Release unclaimed remainder back to pending when a batch aborts early."""
     if not remaining_rows:
         return
-    now = utc_now()
-    for article, _ in remaining_rows:
-        article.summary_status = "pending"
-        article.updated_at = now
+    article_ids = [article.id for article, _ in remaining_rows]
+    await db.execute(
+        update(Article)
+        .where(Article.id.in_(article_ids))
+        .values(summary_status="pending", updated_at=utc_now())
+        .execution_options(synchronize_session=False)
+    )
     await db.commit()
 
 
@@ -302,6 +348,7 @@ async def run_ai_summarization_batch(
     )
     db.add(job)
     await db.commit()
+    job_id = str(job.id)
 
     topics = list(
         (
@@ -330,11 +377,18 @@ async def run_ai_summarization_batch(
             if idx > 0 and pacing_seconds > 0:
                 await asyncio.sleep(pacing_seconds)
 
+            article_id = str(article.id)
+            if not await _article_exists(db, article_id):
+                logger.info("Skipping summarization for deleted article=%s", article_id)
+                continue
+
             # 1. Check for syndicated duplicate summary before spending an LLM call
             syndicated = await _find_syndicated_summary(db, article=article)
             if syndicated is not None:
-                db.add(
-                    ArticleSummary(
+                saved = await _update_article_if_present(
+                    db,
+                    article_id,
+                    summary=ArticleSummary(
                         article_id=article.id,
                         category_topic_id=syndicated.category_topic_id,
                         bullet_summary=list(syndicated.bullet_summary),
@@ -344,14 +398,14 @@ async def run_ai_summarization_batch(
                         prompt_version=syndicated.prompt_version,
                         input_tokens=0,
                         output_tokens=0,
-                    )
+                    ),
+                    summary_status="completed",
+                    last_error=None,
+                    next_retry_at=None,
+                    updated_at=utc_now(),
                 )
-                article.summary_status = "completed"
-                article.last_error = None
-                article.next_retry_at = None
-                article.updated_at = utc_now()
-                await db.commit()
-                reused += 1
+                if saved:
+                    reused += 1
                 continue
 
             # 2. Call OpenAI-compatible AI gateway
@@ -374,39 +428,50 @@ async def run_ai_summarization_batch(
                 )
             except (AuthenticationError, PermissionDeniedError) as exc:
                 logger.critical("AI gateway auth failure (%s): aborting batch", type(exc).__name__)
-                article.summary_status = "pending"
-                article.updated_at = utc_now()
-                await db.commit()
+                await _update_article_if_present(
+                    db,
+                    article_id,
+                    summary_status="pending",
+                    updated_at=utc_now(),
+                )
                 await _release_unprocessed_claims(db, pending_rows[idx + 1 :])
                 errors.append(f"Auth failure: {type(exc).__name__}")
                 aborted = True
                 break
             except RateLimitError:
                 logger.warning("AI gateway returned 429; pausing summarization batch")
-                article.summary_status = "pending"
-                article.next_retry_at = utc_now() + timedelta(minutes=30)
-                article.last_error = "Rate limited (429)"
-                article.updated_at = utc_now()
-                await db.commit()
+                await _update_article_if_present(
+                    db,
+                    article_id,
+                    summary_status="pending",
+                    next_retry_at=utc_now() + timedelta(minutes=30),
+                    last_error="Rate limited (429)",
+                    updated_at=utc_now(),
+                )
                 await _release_unprocessed_claims(db, pending_rows[idx + 1 :])
                 errors.append("Rate limited (429)")
                 aborted = True
                 break
             except (APITimeoutError, APIConnectionError, APIStatusError) as exc:
-                article.retry_count += 1
-                article.last_error = f"{type(exc).__name__}"[:500]
-                article.updated_at = utc_now()
-                if article.retry_count >= MAX_RETRIES:
-                    article.summary_status = "failed"
-                    article.next_retry_at = None
-                else:
-                    article.summary_status = "failed"
-                    article.next_retry_at = utc_now() + timedelta(
-                        minutes=_backoff_minutes(article.retry_count)
-                    )
-                await db.commit()
-                failed += 1
-                errors.append(f"{article.id}: {article.last_error}")
+                next_retry_count = article.retry_count + 1
+                error_label = f"{type(exc).__name__}"[:500]
+                next_retry_at = (
+                    None
+                    if next_retry_count >= MAX_RETRIES
+                    else utc_now() + timedelta(minutes=_backoff_minutes(next_retry_count))
+                )
+                saved = await _update_article_if_present(
+                    db,
+                    article_id,
+                    retry_count=next_retry_count,
+                    last_error=error_label,
+                    summary_status="failed",
+                    next_retry_at=next_retry_at,
+                    updated_at=utc_now(),
+                )
+                if saved:
+                    failed += 1
+                    errors.append(f"{article_id}: {error_label}")
                 continue
 
             raw_content = (
@@ -427,31 +492,45 @@ async def run_ai_summarization_batch(
                     fallback_topic_id=source.default_topic_id,
                 )
             except (ValueError, json.JSONDecodeError) as exc:
-                article.retry_count += 1
-                article.last_error = f"Invalid summary JSON: {exc}"[:500]
-                article.updated_at = utc_now()
-                if article.retry_count >= MAX_JSON_RETRIES:
-                    article.summary_status = "failed"
-                    article.next_retry_at = None
-                else:
-                    article.summary_status = "failed"
-                    article.next_retry_at = utc_now() + timedelta(minutes=30)
-                await db.commit()
-                failed += 1
-                errors.append(f"{article.id}: invalid JSON")
+                next_retry_count = article.retry_count + 1
+                error_label = f"Invalid summary JSON: {exc}"[:500]
+                next_retry_at = (
+                    None
+                    if next_retry_count >= MAX_JSON_RETRIES
+                    else utc_now() + timedelta(minutes=30)
+                )
+                saved = await _update_article_if_present(
+                    db,
+                    article_id,
+                    retry_count=next_retry_count,
+                    last_error=error_label,
+                    summary_status="failed",
+                    next_retry_at=next_retry_at,
+                    updated_at=utc_now(),
+                )
+                if saved:
+                    failed += 1
+                    errors.append(f"{article_id}: invalid JSON")
                 continue
 
             if not parsed.is_substantive:
-                article.summary_status = "skipped"
-                article.last_error = None
-                article.next_retry_at = None
-                article.updated_at = utc_now()
-                await db.commit()
-                skipped += 1
+                saved = await _update_article_if_present(
+                    db,
+                    article_id,
+                    summary_status="skipped",
+                    last_error=None,
+                    next_retry_at=None,
+                    updated_at=utc_now(),
+                )
+                if saved:
+                    skipped += 1
                 continue
 
-            db.add(
-                ArticleSummary(
+            # Commit per article so incremental sync delivers summaries progressively
+            saved = await _update_article_if_present(
+                db,
+                article_id,
+                summary=ArticleSummary(
                     article_id=article.id,
                     category_topic_id=parsed.category,
                     bullet_summary=parsed.bullet_summary,
@@ -461,15 +540,35 @@ async def run_ai_summarization_batch(
                     prompt_version=PROMPT_VERSION,
                     input_tokens=in_tokens,
                     output_tokens=out_tokens,
-                )
+                ),
+                summary_status="completed",
+                last_error=None,
+                next_retry_at=None,
+                updated_at=utc_now(),
             )
-            article.summary_status = "completed"
-            article.last_error = None
-            article.next_retry_at = None
-            article.updated_at = utc_now()
-            # Commit per article so incremental sync delivers summaries progressively
+            if saved:
+                generated += 1
+    except Exception as exc:
+        logger.exception("AI summarization batch crashed: %s", exc)
+        await db.rollback()
+        try:
+            await db.execute(
+                update(ProcessingJob)
+                .where(ProcessingJob.id == job_id)
+                .values(
+                    status="failed",
+                    summaries_generated=generated,
+                    summaries_failed=failed,
+                    total_tokens_used=total_tokens,
+                    error_summary=f"{type(exc).__name__}: {exc}"[:2000],
+                    finished_at=utc_now(),
+                )
+                .execution_options(synchronize_session=False)
+            )
             await db.commit()
-            generated += 1
+        except Exception:
+            await db.rollback()
+        raise
     finally:
         if owns_client:
             await client.close()
@@ -495,5 +594,5 @@ async def run_ai_summarization_batch(
         summaries_skipped=skipped,
         summaries_failed=failed,
         total_tokens_used=total_tokens,
-        job_id=str(job.id),
+        job_id=job_id,
     )

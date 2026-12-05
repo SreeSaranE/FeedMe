@@ -24,10 +24,10 @@ from app.pipeline.coordinator import coordinator
 def _reset_pipeline_coordinator():
     """Keep background coordinator deterministic and isolated across unit tests."""
     coordinator.reset(auto_start=False)
-    sync_module._last_refresh_by_user.clear()
+    sync_module.refresh_rate_limiter.clear()
     yield
     coordinator.reset(auto_start=False)
-    sync_module._last_refresh_by_user.clear()
+    sync_module.refresh_rate_limiter.clear()
 
 
 @pytest.fixture(scope="session")

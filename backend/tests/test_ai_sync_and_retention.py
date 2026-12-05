@@ -393,3 +393,230 @@ async def test_articles_states_batch_and_incremental_sync(
     assert sync2.status_code == 200
     assert sync2.json()["articles"] == []
     assert sync2.json()["article_states"] == []
+
+
+async def test_article_detail_authz_custom_name_and_bookmarked_disabled_feed(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_jwks,
+) -> None:
+    await seed_catalog(db_session)
+    u1_id = str(uuid4())
+    u2_id = str(uuid4())
+    u1_headers = {"Authorization": f"Bearer {mock_jwks(user_id=u1_id)}"}
+    u2_headers = {"Authorization": f"Bearer {mock_jwks(user_id=u2_id)}"}
+    assert (await client.get("/api/v1/me", headers=u1_headers)).status_code == 200
+    assert (await client.get("/api/v1/me", headers=u2_headers)).status_code == 200
+
+    src, art = await _make_source_and_article(
+        db_session,
+        url="https://private.example.com/secret-post",
+        title="Private Feed Article",
+        summary_status="completed",
+    )
+    db_session.add(
+        ArticleSummary(
+            article_id=art.id,
+            category_topic_id="engineering",
+            bullet_summary=["Private bullet"],
+            significance="Private significance.",
+            model_used="fast-model",
+        )
+    )
+    sub = UserSubscription(
+        user_id=u1_id,
+        source_id=src.id,
+        custom_name="My Custom Feed",
+        is_enabled=True,
+    )
+    db_session.add(sub)
+    db_session.add(UserArticleState(user_id=u1_id, article_id=art.id, is_bookmarked=True))
+    await db_session.commit()
+
+    # Subscribed user sees detail with their custom_name
+    d1 = await client.get(f"/api/v1/articles/{art.id}", headers=u1_headers)
+    assert d1.status_code == 200
+    assert d1.json()["source_name"] == "My Custom Feed"
+
+    # Unsubscribed, unbookmarked user cannot read another user's feed article
+    d2 = await client.get(f"/api/v1/articles/{art.id}", headers=u2_headers)
+    assert d2.status_code == 404
+
+    # Disabling the feed still preserves bookmarked articles in bookmarked_only=true & detail
+    sub.is_enabled = False
+    await db_session.commit()
+
+    bm_list = await client.get("/api/v1/articles?bookmarked_only=true", headers=u1_headers)
+    assert bm_list.status_code == 200
+    assert [item["id"] for item in bm_list.json()["items"]] == [str(art.id)]
+    assert bm_list.json()["items"][0]["source_name"] == "My Custom Feed"
+
+    d1_after = await client.get(f"/api/v1/articles/{art.id}", headers=u1_headers)
+    assert d1_after.status_code == 200
+
+
+async def test_states_batch_clamps_future_client_timestamp(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_jwks,
+) -> None:
+    await seed_catalog(db_session)
+    user_id = str(uuid4())
+    headers = {"Authorization": f"Bearer {mock_jwks(user_id=user_id)}"}
+    assert (await client.get("/api/v1/me", headers=headers)).status_code == 200
+
+    src, art = await _make_source_and_article(
+        db_session,
+        url="https://ex.com/future-ts",
+        title="Future TS Article",
+        summary_status="completed",
+    )
+    db_session.add(UserSubscription(user_id=user_id, source_id=src.id, is_enabled=True))
+    await db_session.commit()
+
+    far_future = utc_now() + timedelta(days=365)
+    r1 = await client.post(
+        "/api/v1/article-states/batch",
+        headers=headers,
+        json={
+            "updates": [
+                {
+                    "article_id": str(art.id),
+                    "is_read": True,
+                    "client_updated_at": far_future.isoformat(),
+                }
+            ]
+        },
+    )
+    assert r1.status_code == 200
+    assert r1.json()["applied"] == 1
+
+    # A subsequent update at current server time must NOT be locked out by the far-future ts
+    r2 = await client.post(
+        "/api/v1/article-states/batch",
+        headers=headers,
+        json={
+            "updates": [
+                {
+                    "article_id": str(art.id),
+                    "is_read": False,
+                    "client_updated_at": utc_now().isoformat(),
+                }
+            ]
+        },
+    )
+    assert r2.status_code == 200
+    assert r2.json()["applied"] == 1
+
+    # Delta sync using server_time returned by r2 must NOT infinitely replay the clamped row
+    sync_resp = await client.get(
+        "/api/v1/sync",
+        params={"since": r2.json()["server_time"]},
+        headers=headers,
+    )
+    assert sync_resp.status_code == 200
+    assert sync_resp.json()["article_states"] == []
+
+
+async def test_daily_budget_counts_realtime_non_reused_article_summaries(
+    db_session: AsyncSession,
+) -> None:
+    from app.pipeline.summarizer import _today_summaries_used
+
+    await seed_catalog(db_session)
+    src, art1 = await _make_source_and_article(
+        db_session, url="https://ex.com/budget-1", summary_status="completed"
+    )
+    _, art2 = await _make_source_and_article(
+        db_session, source=src, url="https://ex.com/budget-2", summary_status="completed"
+    )
+    db_session.add(
+        ArticleSummary(
+            article_id=art1.id,
+            category_topic_id="engineering",
+            bullet_summary=["B1"],
+            significance="S1",
+            model_used="fast-model",
+        )
+    )
+    db_session.add(
+        ArticleSummary(
+            article_id=art2.id,
+            category_topic_id="engineering",
+            bullet_summary=["B1"],
+            significance="S1",
+            model_used="fast-model:reused",
+        )
+    )
+    await db_session.commit()
+
+    # Counts art1 (real LLM summary) even with 0 completed ProcessingJobs; ignores :reused art2
+    assert await _today_summaries_used(db_session) == 1
+
+
+async def test_sync_continuation_omits_subs_and_delta_propagates_source_update(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_jwks,
+) -> None:
+    await seed_catalog(db_session)
+    user_id = str(uuid4())
+    headers = {"Authorization": f"Bearer {mock_jwks(user_id=user_id)}"}
+    assert (await client.get("/api/v1/me", headers=headers)).status_code == 200
+
+    src, art1 = await _make_source_and_article(
+        db_session, url="https://ex.com/pg-1", title="Page 1", summary_status="completed"
+    )
+    _, art2 = await _make_source_and_article(
+        db_session,
+        source=src,
+        url="https://ex.com/pg-2",
+        title="Page 2",
+        summary_status="completed",
+    )
+    now = utc_now()
+    art1.updated_at = now
+    art2.updated_at = now - timedelta(minutes=5)
+    for art in (art1, art2):
+        db_session.add(
+            ArticleSummary(
+                article_id=art.id,
+                category_topic_id="engineering",
+                bullet_summary=["B1"],
+                significance="S1",
+                model_used="fast-model",
+            )
+        )
+    db_session.add(UserSubscription(user_id=user_id, source_id=src.id, is_enabled=True))
+    db_session.add(UserArticleState(user_id=user_id, article_id=art1.id, is_read=True))
+    await db_session.commit()
+
+    # Page 1 includes subscriptions and states
+    p1 = await client.get("/api/v1/sync?limit=1", headers=headers)
+    assert p1.status_code == 200
+    d1 = p1.json()
+    assert len(d1["subscriptions"]) == 1
+    assert len(d1["article_states"]) == 1
+    assert d1["has_more"] is True
+
+    # Page 2 (cursor continuation) omits redundant subscriptions & states
+    p2 = await client.get(
+        "/api/v1/sync", params={"limit": 1, "cursor": d1["next_cursor"]}, headers=headers
+    )
+    assert p2.status_code == 200
+    d2 = p2.json()
+    assert d2["subscriptions"] == []
+    assert d2["article_states"] == []
+    assert len(d2["articles"]) == 1
+
+    # Updating RssSource status propagates via delta sync even when UserSubscription is untouched
+    src.status = "degraded"
+    src.updated_at = utc_now() + timedelta(seconds=2)
+    await db_session.commit()
+
+    delta = await client.get(
+        "/api/v1/sync", params={"since": d1["server_time"]}, headers=headers
+    )
+    assert delta.status_code == 200
+    assert len(delta.json()["subscriptions"]) == 1
+    assert delta.json()["subscriptions"][0]["status"] == "degraded"

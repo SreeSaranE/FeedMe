@@ -1,7 +1,12 @@
+import asyncio
+from uuid import UUID
+
+import httpx
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.me import _get_or_create_profile
@@ -13,6 +18,7 @@ from app.db.base import utc_now
 from app.db.models import RssSource, UserSubscription
 from app.db.session import get_db
 from app.pipeline.coordinator import (
+    adjust_subscriber_count,
     cleanup_orphaned_source_articles,
     coordinator,
     identify_sources_needing_work,
@@ -27,7 +33,9 @@ router = APIRouter(tags=["Feeds & Subscriptions"])
 
 MAX_SUBSCRIPTIONS_PER_USER = 50
 MAX_CUSTOM_FEEDS_PER_USER = 10
+OPML_VALIDATION_CONCURRENCY = 4
 custom_feed_rate_limiter = SlidingWindowRateLimiter(max_requests=10, window_seconds=3600.0)
+opml_import_rate_limiter = SlidingWindowRateLimiter(max_requests=3, window_seconds=3600.0)
 
 
 class FeedSourceResponse(BaseModel):
@@ -50,7 +58,7 @@ class SubscriptionResponse(BaseModel):
 
 
 class SubscribeCatalogRequest(BaseModel):
-    source_id: str
+    source_id: UUID
 
 
 class AddCustomFeedRequest(BaseModel):
@@ -136,8 +144,12 @@ async def list_feed_catalog(
     if topic_id:
         stmt = stmt.where(RssSource.default_topic_id == topic_id)
     if q and q.strip():
-        pattern = f"%{q.strip()}%"
-        stmt = stmt.where(RssSource.title.ilike(pattern) | RssSource.canonical_url.ilike(pattern))
+        escaped_q = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped_q}%"
+        stmt = stmt.where(
+            RssSource.title.ilike(pattern, escape="\\")
+            | RssSource.canonical_url.ilike(pattern, escape="\\")
+        )
 
     stmt = stmt.order_by(RssSource.is_default_for_topic.desc(), RssSource.title.asc())
     sources = (await db.execute(stmt)).scalars().all()
@@ -172,7 +184,7 @@ async def subscribe_to_source(
     await _get_or_create_profile(db, current_user)
 
     source = (
-        await db.execute(select(RssSource).where(RssSource.id == payload.source_id))
+        await db.execute(select(RssSource).where(RssSource.id == str(payload.source_id)))
     ).scalar_one_or_none()
     if source is None:
         raise AppError(status_code=404, code="NOT_FOUND", message="Feed source not found.")
@@ -213,7 +225,7 @@ async def subscribe_to_source(
         )
         db.add(sub)
 
-    source.subscriber_count += 1
+    await adjust_subscriber_count(db, str(source.id), 1)
     sources_to_queue = await identify_sources_needing_work(db, [str(source.id)])
     await db.commit()
     await db.refresh(sub)
@@ -263,8 +275,14 @@ async def add_custom_feed(
             is_mixed_topic=True,
             created_by_user_id=current_user.id,
         )
-        db.add(source)
-        await db.flush()
+        try:
+            async with db.begin_nested():
+                db.add(source)
+                await db.flush()
+        except IntegrityError:
+            source = (
+                await db.execute(select(RssSource).where(RssSource.url_hash == u_hash))
+            ).scalar_one()
     elif not source.is_curated:
         # Check custom feed cap if subscribing to an existing non-curated source
         existing_sub = (
@@ -315,7 +333,7 @@ async def add_custom_feed(
         )
         db.add(sub)
 
-    source.subscriber_count += 1
+    await adjust_subscriber_count(db, str(source.id), 1)
     sources_to_queue = await identify_sources_needing_work(db, [str(source.id)])
     await db.commit()
     await db.refresh(sub)
@@ -329,7 +347,7 @@ async def add_custom_feed(
     response_model=SubscriptionResponse,
 )
 async def update_subscription(
-    subscription_id: str,
+    subscription_id: UUID,
     payload: UpdateSubscriptionRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -339,7 +357,7 @@ async def update_subscription(
             select(UserSubscription, RssSource)
             .join(RssSource, RssSource.id == UserSubscription.source_id)
             .where(
-                UserSubscription.id == subscription_id,
+                UserSubscription.id == str(subscription_id),
                 UserSubscription.user_id == current_user.id,
                 UserSubscription.deleted_at.is_(None),
             )
@@ -362,12 +380,14 @@ async def update_subscription(
         if new_enabled != sub.is_enabled:
             sub.is_enabled = new_enabled
             if new_enabled:
-                source.subscriber_count += 1
+                await adjust_subscriber_count(db, str(source.id), 1)
                 enabling_source = True
             else:
-                source.subscriber_count = max(0, source.subscriber_count - 1)
-                if source.subscriber_count == 0:
-                    await cleanup_orphaned_source_articles(db, source)
+                new_count = await adjust_subscriber_count(db, str(source.id), -1)
+                if new_count == 0:
+                    await cleanup_orphaned_source_articles(
+                        db, source, known_subscriber_count=new_count
+                    )
 
     if updates:
         sub.updated_at = utc_now()
@@ -387,7 +407,7 @@ async def update_subscription(
 
 @router.delete("/api/v1/subscriptions/{subscription_id}")
 async def delete_subscription(
-    subscription_id: str,
+    subscription_id: UUID,
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
@@ -396,7 +416,7 @@ async def delete_subscription(
             select(UserSubscription, RssSource)
             .join(RssSource, RssSource.id == UserSubscription.source_id)
             .where(
-                UserSubscription.id == subscription_id,
+                UserSubscription.id == str(subscription_id),
                 UserSubscription.user_id == current_user.id,
                 UserSubscription.deleted_at.is_(None),
             )
@@ -408,13 +428,16 @@ async def delete_subscription(
 
     sub, source = row
     now = utc_now()
+    new_count: int | None = None
     if sub.is_enabled:
-        source.subscriber_count = max(0, source.subscriber_count - 1)
+        new_count = await adjust_subscriber_count(db, str(source.id), -1)
     sub.is_enabled = False
     sub.deleted_at = now
     sub.updated_at = now
-    if source.subscriber_count == 0:
-        await cleanup_orphaned_source_articles(db, source)
+    if new_count == 0 or (new_count is None and source.subscriber_count == 0):
+        await cleanup_orphaned_source_articles(
+            db, source, known_subscriber_count=0
+        )
 
     await db.commit()
     return {"status": "deleted"}
@@ -426,32 +449,79 @@ async def import_opml(
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ImportOpmlResponse:
+    opml_import_rate_limiter.enforce(current_user.id)
     await _get_or_create_profile(db, current_user)
     entries = parse_opml_urls(payload.opml_xml, max_urls=MAX_SUBSCRIPTIONS_PER_USER)
 
     active_total = await _active_subscription_count(db, current_user.id)
     active_custom = await _active_custom_feed_count(db, current_user.id)
 
+    if active_total >= MAX_SUBSCRIPTIONS_PER_USER:
+        return ImportOpmlResponse(added=0, skipped=len(entries), invalid=[])
+
+    sem = asyncio.Semaphore(OPML_VALIDATION_CONCURRENCY)
+
+    async def _validate_one(
+        raw_url: str,
+        custom_title: str | None,
+        http_client: httpx.AsyncClient,
+    ):
+        async with sem:
+            try:
+                validated = await validate_and_discover_feed(raw_url, client=http_client)
+                return raw_url, custom_title, validated
+            except AppError:
+                return raw_url, custom_title, None
+
+    async with httpx.AsyncClient(
+        follow_redirects=False,
+        timeout=httpx.Timeout(15.0),
+        limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+    ) as http_client:
+        validated_results = await asyncio.gather(
+            *(
+                _validate_one(raw_url, custom_title, http_client)
+                for raw_url, custom_title in entries
+            )
+        )
+
     added = 0
     skipped = 0
     invalid: list[str] = []
     added_source_ids: list[str] = []
+    seen_canonical_hashes: set[str] = set()
 
-    for raw_url, custom_title in entries:
+    for raw_url, custom_title, validated in validated_results:
         if active_total >= MAX_SUBSCRIPTIONS_PER_USER:
             skipped += 1
             continue
 
-        try:
-            validated = await validate_and_discover_feed(raw_url)
-        except AppError:
+        if validated is None:
             invalid.append(raw_url)
             continue
 
         u_hash = hash_url(validated.canonical_url)
+        if u_hash in seen_canonical_hashes:
+            skipped += 1
+            continue
+        seen_canonical_hashes.add(u_hash)
         source = (
             await db.execute(select(RssSource).where(RssSource.url_hash == u_hash))
         ).scalar_one_or_none()
+
+        existing: UserSubscription | None = None
+        if source is not None:
+            existing = (
+                await db.execute(
+                    select(UserSubscription).where(
+                        UserSubscription.user_id == current_user.id,
+                        UserSubscription.source_id == source.id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is not None and existing.deleted_at is None:
+                skipped += 1
+                continue
 
         if source is None:
             if active_custom >= MAX_CUSTOM_FEEDS_PER_USER:
@@ -468,39 +538,40 @@ async def import_opml(
                 is_mixed_topic=True,
                 created_by_user_id=current_user.id,
             )
-            db.add(source)
-            await db.flush()
+            try:
+                async with db.begin_nested():
+                    db.add(source)
+                    await db.flush()
+            except IntegrityError:
+                source = (
+                    await db.execute(select(RssSource).where(RssSource.url_hash == u_hash))
+                ).scalar_one()
+            active_custom += 1
+        elif not source.is_curated:
+            if active_custom >= MAX_CUSTOM_FEEDS_PER_USER:
+                skipped += 1
+                continue
             active_custom += 1
 
-        existing = (
-            await db.execute(
-                select(UserSubscription).where(
-                    UserSubscription.user_id == current_user.id,
-                    UserSubscription.source_id == source.id,
-                )
-            )
-        ).scalar_one_or_none()
-
-        if existing is not None and existing.deleted_at is None:
-            skipped += 1
-            continue
-
+        cleaned_title = (
+            custom_title.strip()[:160] if custom_title and custom_title.strip() else None
+        )
         if existing is not None:
             existing.deleted_at = None
             existing.is_enabled = True
-            existing.custom_name = custom_title or existing.custom_name
+            existing.custom_name = cleaned_title or existing.custom_name
             existing.updated_at = utc_now()
         else:
             db.add(
                 UserSubscription(
                     user_id=current_user.id,
                     source_id=source.id,
-                    custom_name=custom_title,
+                    custom_name=cleaned_title,
                     is_enabled=True,
                 )
             )
 
-        source.subscriber_count += 1
+        await adjust_subscriber_count(db, str(source.id), 1)
         active_total += 1
         added += 1
         added_source_ids.append(str(source.id))

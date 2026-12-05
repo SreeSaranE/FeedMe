@@ -5,7 +5,7 @@ from datetime import timedelta
 
 import httpx
 from openai import AsyncOpenAI
-from sqlalchemy import delete, exists, or_, select
+from sqlalchemy import case, delete, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.base import utc_now
@@ -21,12 +21,46 @@ from app.pipeline.summarizer import (
 logger = logging.getLogger(__name__)
 
 FRESHNESS_WINDOW_MINUTES = 30
+PAUSED_RETRY_COOLDOWN_HOURS = 24
 ON_DEMAND_MAX_SUMMARIES_PER_FEED = 5
 
 
-async def cleanup_orphaned_source_articles(db: AsyncSession, source: RssSource) -> int:
+async def adjust_subscriber_count(
+    db: AsyncSession,
+    source_id: str,
+    delta: int,
+) -> int:
+    """Atomically adjust RssSource.subscriber_count (clamped >= 0) and return the new count."""
+    if delta >= 0:
+        new_expr = RssSource.subscriber_count + delta
+    else:
+        new_expr = case(
+            (RssSource.subscriber_count + delta < 0, 0),
+            else_=RssSource.subscriber_count + delta,
+        )
+    new_count = (
+        await db.execute(
+            update(RssSource)
+            .where(RssSource.id == source_id)
+            .values(subscriber_count=new_expr, updated_at=utc_now())
+            .returning(RssSource.subscriber_count)
+            .execution_options(synchronize_session=False)
+        )
+    ).scalar_one_or_none()
+    return int(new_count or 0)
+
+
+async def cleanup_orphaned_source_articles(
+    db: AsyncSession,
+    source: RssSource,
+    *,
+    known_subscriber_count: int | None = None,
+) -> int:
     """Delete unbookmarked articles for an unused source and reset its poll cache."""
-    if source.subscriber_count > 0:
+    effective_count = (
+        source.subscriber_count if known_subscriber_count is None else known_subscriber_count
+    )
+    if effective_count > 0:
         return 0
 
     bookmarked_exists = exists(
@@ -69,6 +103,7 @@ async def identify_sources_needing_work(
 
     now = utc_now()
     fresh_cutoff = now - timedelta(minutes=freshness_minutes)
+    paused_cutoff = now - timedelta(hours=PAUSED_RETRY_COOLDOWN_HOURS)
     stale_proc_cutoff = now - timedelta(minutes=STALE_PROCESSING_MINUTES)
 
     sources = list(
@@ -118,11 +153,15 @@ async def identify_sources_needing_work(
         if src is None:
             continue
 
-        needs_poll = (
-            src.last_polled_at is None
-            or src.last_polled_at <= fresh_cutoff
-            or src.next_poll_at <= now
-        )
+        if src.status == "paused":
+            can_retry_paused = src.last_polled_at is None or src.last_polled_at <= paused_cutoff
+            needs_poll = can_retry_paused
+        else:
+            needs_poll = (
+                src.last_polled_at is None
+                or src.last_polled_at <= fresh_cutoff
+                or src.next_poll_at <= now
+            )
         has_pending = sid in pending_source_ids
 
         if needs_poll:
@@ -221,7 +260,7 @@ class FeedPipelineCoordinator:
 
             now = utc_now()
             fresh_cutoff = now - timedelta(minutes=FRESHNESS_WINDOW_MINUTES)
-            needs_poll = (
+            needs_poll = source.status != "paused" and (
                 source.last_polled_at is None
                 or source.last_polled_at <= fresh_cutoff
                 or source.next_poll_at <= now
@@ -265,8 +304,10 @@ class FeedPipelineCoordinator:
         owns_http = http_client is None
         client = http_client or httpx.AsyncClient(
             follow_redirects=False,
+            timeout=httpx.Timeout(15.0),
             limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
         )
+        cancelled = False
         try:
             while not self._queue.empty():
                 source_id = self._queue.get_nowait()
@@ -282,6 +323,7 @@ class FeedPipelineCoordinator:
                         logger.info("Stopping on-demand drain: daily AI budget exhausted")
                         abort_queue = True
                 except asyncio.CancelledError:
+                    cancelled = True
                     raise
                 except Exception:
                     logger.exception("On-demand processing failed for source=%s", source_id)
@@ -298,6 +340,10 @@ class FeedPipelineCoordinator:
         finally:
             if owns_http:
                 await client.aclose()
+            if self._worker_task is asyncio.current_task():
+                self._worker_task = None
+            if not cancelled and not self._queue.empty() and self._auto_start:
+                self._ensure_worker_started()
 
     async def drain_now(
         self,

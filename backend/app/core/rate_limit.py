@@ -69,12 +69,17 @@ class SlidingWindowRateLimiter:
 
 
 def get_client_ip(request: Request) -> str:
-    """Extract client IP, respecting X-Forwarded-For from Render's reverse proxy."""
+    """Extract client IP using trusted proxy headers without trusting client-spoofed hops."""
+    for header in ("x-render-client-ip", "cf-connecting-ip"):
+        val = (request.headers.get(header) or "").strip()
+        if val:
+            return val
     forwarded = request.headers.get("x-forwarded-for")
     if forwarded:
-        first = forwarded.split(",")[0].strip()
-        if first:
-            return first
+        # Use the rightmost hop appended by the reverse proxy rather than spoofable leftmost entries
+        last = forwarded.split(",")[-1].strip()
+        if last:
+            return last
     if request.client and request.client.host:
         return request.client.host
     return "unknown"

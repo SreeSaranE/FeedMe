@@ -12,6 +12,7 @@ from app.core.auth import (
 from app.db.base import utc_now
 from app.db.models import RssSource, UserProfile, UserSubscription, UserTopic
 from app.db.session import get_db
+from app.pipeline.coordinator import adjust_subscriber_count, cleanup_orphaned_source_articles
 
 router = APIRouter(prefix="/api/v1/me", tags=["Account"])
 
@@ -181,11 +182,16 @@ async def delete_me(
                 )
             )
         ).scalars().all()
-        for source in active_sources:
-            source.subscriber_count = max(0, source.subscriber_count - 1)
 
         await db.delete(profile)
         await db.flush()
+
+        for source in active_sources:
+            new_count = await adjust_subscriber_count(db, str(source.id), -1)
+            if new_count == 0:
+                await cleanup_orphaned_source_articles(
+                    db, source, known_subscriber_count=new_count
+                )
 
     try:
         await delete_supabase_auth_user(current_user.id)

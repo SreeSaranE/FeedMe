@@ -1,10 +1,15 @@
 import asyncio
 import logging
+import weakref
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import Any
+from uuid import uuid4
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -22,7 +27,7 @@ from app.pipeline.parser import ParsedFeedEntry, parse_feed_entries
 logger = logging.getLogger(__name__)
 
 _IN_PROCESS_LOCK = asyncio.Lock()
-_SOURCE_LOCKS: dict[str, asyncio.Lock] = {}
+_SOURCE_LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
 
 def _get_source_lock(source_id: str) -> asyncio.Lock:
@@ -116,6 +121,24 @@ async def _extract_with_limit(
 ) -> str:
     async with semaphore:
         return await extract_article_text(url, summary_text, client=client)
+
+
+async def _insert_article_ignore_conflict(
+    db: AsyncSession,
+    values: dict[str, Any],
+) -> bool:
+    """Insert an Article ignoring unique conflicts on url_hash or (source_id, external_guid)."""
+    bind = db.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else ""
+    if dialect_name == "postgresql":
+        stmt = pg_insert(Article).values(**values).on_conflict_do_nothing()
+    elif dialect_name == "sqlite":
+        stmt = sqlite_insert(Article).values(**values).on_conflict_do_nothing()
+    else:
+        db.add(Article(**values))
+        return True
+    res = await db.execute(stmt)
+    return int(res.rowcount or 0) > 0
 
 
 async def _persist_fetched_payload(
@@ -214,23 +237,29 @@ async def _persist_fetched_payload(
     new_for_source = 0
     for (entry, canon_url, u_hash), enriched_text in zip(candidates, enriched_texts, strict=True):
         content_hash = compute_content_hash(entry.title, enriched_text)
-        db.add(
-            Article(
-                source_id=source.id,
-                external_guid=entry.external_guid,
-                canonical_url=canon_url,
-                url_hash=u_hash,
-                content_hash=content_hash,
-                title=entry.title,
-                author=entry.author,
-                published_at=entry.published_at,
-                image_url=entry.image_url,
-                raw_excerpt=truncate_excerpt(enriched_text),
-                feed_tags=entry.feed_tags,
-                summary_status="pending",
-            )
+        inserted = await _insert_article_ignore_conflict(
+            db,
+            {
+                "id": str(uuid4()),
+                "source_id": source.id,
+                "external_guid": entry.external_guid,
+                "canonical_url": canon_url,
+                "url_hash": u_hash,
+                "content_hash": content_hash,
+                "title": entry.title,
+                "author": entry.author,
+                "published_at": entry.published_at,
+                "image_url": entry.image_url,
+                "raw_excerpt": truncate_excerpt(enriched_text),
+                "feed_tags": entry.feed_tags,
+                "summary_status": "pending",
+                "retry_count": 0,
+                "fetched_at": poll_time,
+                "updated_at": poll_time,
+            },
         )
-        new_for_source += 1
+        if inserted:
+            new_for_source += 1
 
     if new_for_source > 0:
         source.last_new_article_at = poll_time
@@ -265,6 +294,7 @@ async def poll_single_source(
         owns_client = http_client is None
         client = http_client or httpx.AsyncClient(
             follow_redirects=False,
+            timeout=httpx.Timeout(15.0),
             limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
         )
         try:
@@ -303,6 +333,7 @@ async def run_feed_poll_batch(
         )
         db.add(job)
         await db.commit()
+        job_id = str(job.id)
 
         feeds_processed = 0
         articles_inserted = 0
@@ -329,6 +360,7 @@ async def run_feed_poll_batch(
             owns_client = http_client is None
             client = http_client or httpx.AsyncClient(
                 follow_redirects=False,
+                timeout=httpx.Timeout(15.0),
                 limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
             )
             try:
@@ -338,38 +370,73 @@ async def run_feed_poll_batch(
                 )
 
                 for payload in payloads:
-                    async with _get_source_lock(str(payload.source.id)):
-                        res = await _persist_fetched_payload(db, payload, client=client)
-                        feeds_processed += 1
-                        articles_inserted += res.articles_inserted
-                        if res.error:
-                            errors.append(res.error)
-                        # Commit per feed so inserted articles are immediately visible
-                        await db.commit()
+                    src_id = str(payload.source.id)
+                    src_title = payload.source.title
+                    async with _get_source_lock(src_id):
+                        try:
+                            async with db.begin_nested():
+                                res = await _persist_fetched_payload(db, payload, client=client)
+                            feeds_processed += 1
+                            articles_inserted += res.articles_inserted
+                            if res.error:
+                                errors.append(res.error)
+                            # Commit per feed so inserted articles are immediately visible
+                            await db.commit()
+                        except Exception as feed_exc:
+                            logger.exception(
+                                "Failed persisting feed source=%s: %s",
+                                src_id,
+                                feed_exc,
+                            )
+                            feeds_processed += 1
+                            errors.append(f"{src_title}: {type(feed_exc).__name__}")
             finally:
                 if owns_client:
                     await client.aclose()
 
-            job.feeds_processed = feeds_processed
-            job.articles_inserted = articles_inserted
-            job.finished_at = utc_now()
             if errors and feeds_processed == len(errors):
-                job.status = "failed"
+                final_status = "failed"
             elif errors:
-                job.status = "partial"
+                final_status = "partial"
             else:
-                job.status = "completed"
-            if errors:
-                job.error_summary = "; ".join(errors)[:2000]
+                final_status = "completed"
+            error_summary = "; ".join(errors)[:2000] if errors else None
 
+            await db.execute(
+                update(ProcessingJob)
+                .where(ProcessingJob.id == job_id)
+                .values(
+                    status=final_status,
+                    feeds_processed=feeds_processed,
+                    articles_inserted=articles_inserted,
+                    error_summary=error_summary,
+                    finished_at=utc_now(),
+                )
+            )
             await db.commit()
             return PipelineRunResult(
-                status=job.status,
+                status=final_status,
                 feeds_processed=feeds_processed,
                 articles_inserted=articles_inserted,
-                job_id=str(job.id),
+                job_id=job_id,
             )
         except Exception as exc:
             logger.exception("Feed poll batch crashed: %s", exc)
             await db.rollback()
+            try:
+                await db.execute(
+                    update(ProcessingJob)
+                    .where(ProcessingJob.id == job_id)
+                    .values(
+                        status="failed",
+                        feeds_processed=feeds_processed,
+                        articles_inserted=articles_inserted,
+                        error_summary=f"{type(exc).__name__}: {exc}"[:2000],
+                        finished_at=utc_now(),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
             raise

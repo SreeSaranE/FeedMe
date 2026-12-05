@@ -148,3 +148,57 @@ def test_sliding_window_rate_limiter() -> None:
 
     # After the first hit expires at t=110.0, a new request is allowed
     assert limiter.check("user-1", now=110.1) == (True, 0)
+
+
+def test_redacting_formatter_scrubs_exception_tracebacks() -> None:
+    import logging
+    import sys
+
+    from app.core.logging import RedactingFormatter
+
+    formatter = RedactingFormatter("%(levelname)s | %(message)s")
+    try:
+        raise RuntimeError(
+            "Upstream failed with Bearer secretToken12345 and sk-abcdefghijklmnop123"
+        )
+    except RuntimeError:
+        record = logging.LogRecord(
+            name="test",
+            level=logging.ERROR,
+            pathname=__file__,
+            lineno=1,
+            msg="Unhandled failure",
+            args=(),
+            exc_info=sys.exc_info(),
+        )
+    formatted = formatter.format(record)
+    assert "secretToken12345" not in formatted
+    assert "sk-abcdefghijklmnop123" not in formatted
+    assert "[REDACTED]" in formatted
+
+
+def test_get_client_ip_ignores_spoofed_leftmost_forwarded_for() -> None:
+    from starlette.requests import Request
+
+    from app.core.rate_limit import get_client_ip
+
+    def _make_request(headers: list[tuple[bytes, bytes]]) -> Request:
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/",
+            "headers": headers,
+            "client": ("10.0.0.1", 12345),
+        }
+        return Request(scope)
+
+    req_xff = _make_request([(b"x-forwarded-for", b"1.2.3.4, 203.0.113.9")])
+    assert get_client_ip(req_xff) == "203.0.113.9"
+
+    req_render = _make_request(
+        [
+            (b"x-forwarded-for", b"1.2.3.4, 198.51.100.7"),
+            (b"x-render-client-ip", b"203.0.113.42"),
+        ]
+    )
+    assert get_client_ip(req_render) == "203.0.113.42"

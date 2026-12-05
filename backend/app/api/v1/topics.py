@@ -10,6 +10,7 @@ from app.db.base import utc_now
 from app.db.models import RssSource, Topic, UserSubscription, UserTopic
 from app.db.session import get_db
 from app.pipeline.coordinator import (
+    adjust_subscriber_count,
     cleanup_orphaned_source_articles,
     coordinator,
     identify_sources_needing_work,
@@ -144,9 +145,11 @@ async def replace_my_topics(
         for sub, source in removed_rows:
             sub.is_enabled = False
             sub.updated_at = now
-            source.subscriber_count = max(0, source.subscriber_count - 1)
-            if source.subscriber_count == 0:
-                await cleanup_orphaned_source_articles(db, source)
+            new_count = await adjust_subscriber_count(db, str(source.id), -1)
+            if new_count == 0:
+                await cleanup_orphaned_source_articles(
+                    db, source, known_subscriber_count=new_count
+                )
 
     # Add newly selected topics
     for tid in new_topic_ids:
@@ -161,63 +164,63 @@ async def replace_my_topics(
                     select(func.count(UserSubscription.id)).where(
                         UserSubscription.user_id == current_user.id,
                         UserSubscription.deleted_at.is_(None),
-                        UserSubscription.is_enabled.is_(True),
                     )
                 )
             ).scalar_one()
         )
         remaining_slots = max(0, MAX_SUBSCRIPTIONS_PER_USER - current_sub_count)
 
-        if remaining_slots > 0:
-            default_sources = (
+        default_sources = (
+            await db.execute(
+                select(RssSource).where(
+                    RssSource.default_topic_id.in_(new_topic_ids),
+                    RssSource.is_curated.is_(True),
+                    RssSource.is_default_for_topic.is_(True),
+                )
+            )
+        ).scalars().all()
+
+        existing_subs = {
+            sub.source_id: sub
+            for sub in (
                 await db.execute(
-                    select(RssSource).where(
-                        RssSource.default_topic_id.in_(new_topic_ids),
-                        RssSource.is_curated.is_(True),
-                        RssSource.is_default_for_topic.is_(True),
+                    select(UserSubscription).where(
+                        UserSubscription.user_id == current_user.id,
+                        UserSubscription.source_id.in_([s.id for s in default_sources]),
                     )
                 )
-            ).scalars().all()
+            )
+            .scalars()
+            .all()
+        }
 
-            existing_subs = {
-                sub.source_id: sub
-                for sub in (
-                    await db.execute(
-                        select(UserSubscription).where(
-                            UserSubscription.user_id == current_user.id,
-                            UserSubscription.source_id.in_([s.id for s in default_sources]),
-                        )
+        new_slots_used = 0
+        for source in default_sources:
+            sub = existing_subs.get(source.id)
+            if sub is not None and sub.deleted_at is None and sub.is_enabled:
+                activated_source_ids.append(str(source.id))
+                continue
+            needs_new_slot = sub is None or sub.deleted_at is not None
+            if needs_new_slot and new_slots_used >= remaining_slots:
+                continue
+            if sub is None:
+                db.add(
+                    UserSubscription(
+                        user_id=current_user.id,
+                        source_id=source.id,
+                        is_enabled=True,
                     )
                 )
-                .scalars()
-                .all()
-            }
-
-            for source in default_sources:
-                sub = existing_subs.get(source.id)
-                if sub is not None and sub.deleted_at is None and sub.is_enabled:
-                    activated_source_ids.append(str(source.id))
-                    continue
-                if added_subscriptions >= remaining_slots:
-                    break
-                if sub is None:
-                    db.add(
-                        UserSubscription(
-                            user_id=current_user.id,
-                            source_id=source.id,
-                            is_enabled=True,
-                        )
-                    )
-                    source.subscriber_count += 1
-                    added_subscriptions += 1
-                    activated_source_ids.append(str(source.id))
-                elif sub.deleted_at is not None or not sub.is_enabled:
-                    sub.deleted_at = None
-                    sub.is_enabled = True
-                    sub.updated_at = now
-                    source.subscriber_count += 1
-                    added_subscriptions += 1
-                    activated_source_ids.append(str(source.id))
+                new_slots_used += 1
+            else:
+                sub.deleted_at = None
+                sub.is_enabled = True
+                sub.updated_at = now
+                if needs_new_slot:
+                    new_slots_used += 1
+            await adjust_subscriber_count(db, str(source.id), 1)
+            added_subscriptions += 1
+            activated_source_ids.append(str(source.id))
 
     sources_to_queue = await identify_sources_needing_work(db, activated_source_ids)
     await db.commit()

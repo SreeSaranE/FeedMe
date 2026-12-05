@@ -215,3 +215,114 @@ async def test_overlapping_pipeline_run_is_skipped(client: AsyncClient) -> None:
         resp = await client.post("/internal/jobs/process-feeds?wait=true", headers=cron_headers)
     assert resp.status_code == 200
     assert resp.json() == {"status": "skipped", "reason": "already_running"}
+
+
+@respx.mock
+async def test_cross_feed_duplicate_url_does_not_crash_poll_batch(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    disable_dns_checks,
+) -> None:
+    feed_a = "https://syndicate-a.example.com/rss.xml"
+    feed_b = "https://syndicate-b.example.com/rss.xml"
+    await _create_due_source(db_session, url=feed_a, title="Feed A")
+    await _create_due_source(db_session, url=feed_b, title="Feed B")
+
+    shared_article_url = "https://origin.example.com/shared-story"
+    rss_a = _build_rss([("a-1", "Shared Story", shared_article_url, "Body " * 80)])
+    rss_b = _build_rss([("b-1", "Shared Story", shared_article_url, "Body " * 80)])
+
+    respx.get(feed_a).mock(return_value=httpx.Response(200, content=rss_a))
+    respx.get(feed_b).mock(return_value=httpx.Response(200, content=rss_b))
+
+    cron_headers = {"X-Cron-Secret": get_settings().cron_secret}
+    resp = await client.post("/internal/jobs/process-feeds?wait=true", headers=cron_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "completed"
+    assert body["feeds_processed"] == 2
+    assert body["articles_inserted"] == 1
+
+    articles = list((await db_session.execute(select(Article))).scalars().all())
+    assert len(articles) == 1
+
+
+async def test_safe_fetch_bytes_applies_timeout_on_shared_client(disable_dns_checks) -> None:
+    from contextlib import asynccontextmanager
+
+    from app.core.url_safety import safe_fetch_bytes
+
+    observed_timeouts: list[httpx.Timeout | None] = []
+
+    class _FakeResponse:
+        status_code = 200
+        headers = {"content-type": "application/xml"}
+
+        async def aiter_bytes(self):
+            yield b"<rss />"
+
+    class _SpyClient:
+        @asynccontextmanager
+        async def stream(self, method: str, url: str, *, headers=None, timeout=None):
+            observed_timeouts.append(timeout)
+            yield _FakeResponse()
+
+    res = await safe_fetch_bytes(
+        "https://timeout-check.example.com/rss.xml",
+        client=_SpyClient(),  # type: ignore[arg-type]
+        timeout_seconds=15.0,
+    )
+    assert res.status_code == 200
+    assert len(observed_timeouts) == 1
+    assert isinstance(observed_timeouts[0], httpx.Timeout)
+    assert observed_timeouts[0].read == 15.0
+
+
+@respx.mock
+async def test_persist_failure_on_one_feed_does_not_expire_remaining_feeds_or_job(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    disable_dns_checks,
+    monkeypatch,
+) -> None:
+    feed_bad = "https://boom-persist.example.com/rss.xml"
+    feed_ok = "https://ok-persist.example.com/rss.xml"
+    bad_src = await _create_due_source(db_session, url=feed_bad, title="Boom Feed")
+    await _create_due_source(db_session, url=feed_ok, title="OK Feed")
+
+    respx.get(feed_bad).mock(
+        return_value=httpx.Response(
+            200,
+            content=_build_rss(
+                [("b1", "Bad Item", "https://boom-persist.example.com/1", "X" * 350)]
+            ),
+        )
+    )
+    respx.get(feed_ok).mock(
+        return_value=httpx.Response(
+            200,
+            content=_build_rss([("o1", "OK Item", "https://ok-persist.example.com/1", "Y" * 350)]),
+        )
+    )
+
+    orig_persist = runner_module._persist_fetched_payload
+
+    async def _flaky_persist(db, payload, *, client):
+        if str(payload.source.id) == str(bad_src.id):
+            raise RuntimeError("simulated persist error")
+        return await orig_persist(db, payload, client=client)
+
+    monkeypatch.setattr(runner_module, "_persist_fetched_payload", _flaky_persist)
+
+    cron_headers = {"X-Cron-Secret": get_settings().cron_secret}
+    resp = await client.post("/internal/jobs/process-feeds?wait=true", headers=cron_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "partial"
+    assert body["feeds_processed"] == 2
+    assert body["articles_inserted"] == 1
+
+    jobs = list((await db_session.execute(select(ProcessingJob))).scalars().all())
+    assert len(jobs) == 1
+    assert jobs[0].status == "partial"
+    assert jobs[0].finished_at is not None

@@ -381,3 +381,239 @@ async def test_sync_refresh_endpoint_enqueues_and_enforces_cooldown(
 
     # Keep UserArticleState import exercised cleanly
     assert UserArticleState.__tablename__ == "user_article_states"
+
+
+async def test_summarizer_tolerates_article_deleted_mid_flight(
+    db_session: AsyncSession,
+) -> None:
+    """Deleting articles while an LLM call is in flight must not raise StaleDataError."""
+    from sqlalchemy import delete as sa_delete
+
+    await seed_catalog(db_session)
+    src_url = canonicalize_url("https://midflight.example.com/rss")
+    source = RssSource(
+        canonical_url=src_url,
+        url_hash=hash_url(src_url),
+        title="Midflight Feed",
+        default_topic_id="engineering",
+        subscriber_count=1,
+    )
+    db_session.add(source)
+    await db_session.flush()
+
+    for idx in (1, 2):
+        art_url = canonicalize_url(f"https://midflight.example.com/{idx}")
+        db_session.add(
+            Article(
+                source_id=source.id,
+                canonical_url=art_url,
+                url_hash=hash_url(art_url),
+                title=f"Article {idx}",
+                published_at=utc_now(),
+                raw_excerpt="Detailed article body " * 20,
+                summary_status="pending",
+            )
+        )
+    await db_session.commit()
+
+    class _DeletingFakeCompletions:
+        def __init__(self, response_payload: dict) -> None:
+            self._payload = response_payload
+            self.calls = 0
+
+        async def create(self, **kwargs):
+            self.calls += 1
+            await db_session.execute(
+                sa_delete(Article)
+                .where(Article.source_id == source.id)
+                .execution_options(synchronize_session=False)
+            )
+            await db_session.commit()
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content=json.dumps(self._payload))
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+            )
+
+    class _DeletingFakeAI:
+        def __init__(self, response_payload: dict) -> None:
+            self.completions = _DeletingFakeCompletions(response_payload)
+            self.chat = SimpleNamespace(completions=self.completions)
+
+        async def close(self) -> None:
+            return None
+
+    # 1) Non-substantive path (line 449 StaleDataError in production traceback)
+    fake_non_sub = _DeletingFakeAI(
+        {
+            "is_substantive": False,
+            "category": "engineering",
+            "bullet_summary": [],
+            "significance": "",
+        }
+    )
+    res1 = await run_ai_summarization_batch(
+        db_session,
+        ai_client=fake_non_sub,
+        source_ids=[str(source.id)],
+        pacing_seconds=0.0,
+    )
+    assert res1.status == "completed"
+    assert res1.summaries_skipped == 0
+    assert res1.summaries_generated == 0
+    # Second article was already gone before its LLM call -> skipped without extra API call
+    assert fake_non_sub.completions.calls == 1
+
+    # 2) Substantive path (ensures no FK IntegrityError / StaleDataError when inserting summary)
+    art3_url = canonicalize_url("https://midflight.example.com/3")
+    db_session.add(
+        Article(
+            source_id=source.id,
+            canonical_url=art3_url,
+            url_hash=hash_url(art3_url),
+            title="Article 3",
+            published_at=utc_now(),
+            raw_excerpt="Detailed article body " * 20,
+            summary_status="pending",
+        )
+    )
+    await db_session.commit()
+
+    fake_sub = _DeletingFakeAI(
+        {
+            "is_substantive": True,
+            "category": "engineering",
+            "bullet_summary": ["Point one."],
+            "significance": "Matters.",
+        }
+    )
+    res2 = await run_ai_summarization_batch(
+        db_session,
+        ai_client=fake_sub,
+        source_ids=[str(source.id)],
+        pacing_seconds=0.0,
+    )
+    assert res2.status == "completed"
+    assert res2.summaries_generated == 0
+    assert fake_sub.completions.calls == 1
+
+
+async def test_summarizer_marks_processing_job_failed_on_crash(
+    db_session: AsyncSession,
+) -> None:
+    from app.db.models import ProcessingJob
+
+    await seed_catalog(db_session)
+    src_url = canonicalize_url("https://crash-job.example.com/rss")
+    source = RssSource(
+        canonical_url=src_url,
+        url_hash=hash_url(src_url),
+        title="Crash Feed",
+        default_topic_id="engineering",
+        subscriber_count=1,
+    )
+    db_session.add(source)
+    await db_session.flush()
+
+    art_url = canonicalize_url("https://crash-job.example.com/1")
+    db_session.add(
+        Article(
+            source_id=source.id,
+            canonical_url=art_url,
+            url_hash=hash_url(art_url),
+            title="Crash Article",
+            published_at=utc_now(),
+            raw_excerpt="Detailed article body " * 20,
+            summary_status="pending",
+        )
+    )
+    await db_session.commit()
+
+    fake_ai = _FakeAsyncOpenAI([RuntimeError("unexpected SDK crash")])
+    with pytest.raises(RuntimeError, match="unexpected SDK crash"):
+        await run_ai_summarization_batch(
+            db_session,
+            ai_client=fake_ai,
+            source_ids=[str(source.id)],
+            pacing_seconds=0.0,
+        )
+
+    jobs = list((await db_session.execute(select(ProcessingJob))).scalars().all())
+    assert len(jobs) == 1
+    assert jobs[0].status == "failed"
+    assert jobs[0].finished_at is not None
+    assert "RuntimeError" in (jobs[0].error_summary or "")
+
+
+async def test_coordinator_restarts_worker_if_enqueued_during_client_aclose(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    from app.pipeline.coordinator import FeedPipelineCoordinator
+
+    coord = FeedPipelineCoordinator(auto_start=True)
+    processed: list[str] = []
+    injected_once = False
+
+    async def _fake_process_one(self, source_id: str, **_kwargs) -> str:
+        processed.append(source_id)
+        return "completed"
+
+    orig_aclose = httpx.AsyncClient.aclose
+
+    async def _slow_aclose(self):
+        nonlocal injected_once
+        await orig_aclose(self)
+        if not injected_once:
+            injected_once = True
+            # Simulate a new source arriving while _drain_loop is inside finally: await aclose()
+            coord.enqueue_sources(["source-2"])
+
+    monkeypatch.setattr(FeedPipelineCoordinator, "process_one_source", _fake_process_one)
+    monkeypatch.setattr(httpx.AsyncClient, "aclose", _slow_aclose)
+
+    coord.enqueue_sources(["source-1"])
+    for _ in range(50):
+        if len(processed) == 2 and not coord.is_active_for(["source-1", "source-2"]):
+            break
+        await asyncio.sleep(0.01)
+
+    await coord.shutdown()
+    assert processed == ["source-1", "source-2"]
+    assert not coord.is_active_for(["source-1", "source-2"])
+
+
+async def test_paused_feed_not_reset_before_24h_cooldown(db_session: AsyncSession) -> None:
+    from app.pipeline.coordinator import identify_sources_needing_work
+
+    await seed_catalog(db_session)
+    src_url = canonicalize_url("https://paused-404.example.com/rss")
+    source = RssSource(
+        canonical_url=src_url,
+        url_hash=hash_url(src_url),
+        title="Paused Feed",
+        status="paused",
+        consecutive_failures=15,
+        subscriber_count=1,
+        last_polled_at=utc_now() - timedelta(hours=2),
+        next_poll_at=utc_now() + timedelta(hours=22),
+    )
+    db_session.add(source)
+    await db_session.commit()
+
+    # Within 24h cooldown: must NOT be queued or reset to active
+    queued = await identify_sources_needing_work(db_session, [str(source.id)])
+    assert queued == []
+    assert source.status == "paused"
+
+    # Past 24h cooldown: eligible for retry and reset to active
+    source.last_polled_at = utc_now() - timedelta(hours=25)
+    await db_session.commit()
+
+    queued_after = await identify_sources_needing_work(db_session, [str(source.id)])
+    assert queued_after == [str(source.id)]
+    assert source.status == "active"

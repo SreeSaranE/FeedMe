@@ -1,6 +1,7 @@
 import base64
 import json
 from datetime import datetime
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
@@ -59,7 +60,7 @@ def decode_cursor(cursor: str) -> tuple[datetime, str]:
         raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
         data = json.loads(raw)
         ts = datetime.fromisoformat(data["ts"])
-        item_id = str(data["id"])
+        item_id = str(UUID(str(data["id"])))
         return ts, item_id
     except Exception as exc:
         raise AppError(
@@ -72,7 +73,7 @@ def decode_cursor(cursor: str) -> tuple[datetime, str]:
 @router.get("", response_model=ArticlePageResponse)
 async def list_articles(
     topic_id: str | None = Query(default=None),
-    source_id: str | None = Query(default=None),
+    source_id: UUID | None = Query(default=None),
     unread_only: bool = Query(default=False),
     bookmarked_only: bool = Query(default=False),
     q: str | None = Query(default=None, max_length=120),
@@ -85,7 +86,18 @@ async def list_articles(
         select(Article, ArticleSummary, RssSource, UserSubscription, UserArticleState)
         .join(ArticleSummary, ArticleSummary.article_id == Article.id)
         .join(RssSource, RssSource.id == Article.source_id)
-        .join(
+    )
+    if bookmarked_only:
+        stmt = stmt.outerjoin(
+            UserSubscription,
+            and_(
+                UserSubscription.source_id == Article.source_id,
+                UserSubscription.user_id == current_user.id,
+                UserSubscription.deleted_at.is_(None),
+            ),
+        )
+    else:
+        stmt = stmt.join(
             UserSubscription,
             and_(
                 UserSubscription.source_id == Article.source_id,
@@ -94,23 +106,22 @@ async def list_articles(
                 UserSubscription.is_enabled.is_(True),
             ),
         )
-        .outerjoin(
-            UserArticleState,
-            and_(
-                UserArticleState.article_id == Article.id,
-                UserArticleState.user_id == current_user.id,
-            ),
-        )
-        .where(
-            Article.summary_status == "completed",
-            ArticleSummary.is_substantive.is_(True),
-        )
+
+    stmt = stmt.outerjoin(
+        UserArticleState,
+        and_(
+            UserArticleState.article_id == Article.id,
+            UserArticleState.user_id == current_user.id,
+        ),
+    ).where(
+        Article.summary_status == "completed",
+        ArticleSummary.is_substantive.is_(True),
     )
 
     if topic_id:
         stmt = stmt.where(ArticleSummary.category_topic_id == topic_id)
     if source_id:
-        stmt = stmt.where(Article.source_id == source_id)
+        stmt = stmt.where(Article.source_id == str(source_id))
     if unread_only:
         stmt = stmt.where(
             or_(UserArticleState.is_read.is_(None), UserArticleState.is_read.is_(False))
@@ -118,9 +129,11 @@ async def list_articles(
     if bookmarked_only:
         stmt = stmt.where(UserArticleState.is_bookmarked.is_(True))
     if q and q.strip():
-        pattern = f"%{q.strip()}%"
+        escaped_q = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped_q}%"
         stmt = stmt.where(
-            Article.title.ilike(pattern) | ArticleSummary.significance.ilike(pattern)
+            Article.title.ilike(pattern, escape="\\")
+            | ArticleSummary.significance.ilike(pattern, escape="\\")
         )
 
     if cursor:
@@ -146,7 +159,7 @@ async def list_articles(
         ArticleItemResponse(
             id=str(art.id),
             source_id=str(art.source_id),
-            source_name=sub.custom_name or src.title,
+            source_name=(sub.custom_name if sub else None) or src.title,
             title=art.title,
             canonical_url=art.canonical_url,
             author=art.author,
@@ -166,15 +179,23 @@ async def list_articles(
 
 @router.get("/{article_id}", response_model=ArticleDetailResponse)
 async def get_article_detail(
-    article_id: str,
+    article_id: UUID,
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ArticleDetailResponse:
     row = (
         await db.execute(
-            select(Article, ArticleSummary, RssSource, UserArticleState)
+            select(Article, ArticleSummary, RssSource, UserSubscription, UserArticleState)
             .join(ArticleSummary, ArticleSummary.article_id == Article.id)
             .join(RssSource, RssSource.id == Article.source_id)
+            .outerjoin(
+                UserSubscription,
+                and_(
+                    UserSubscription.source_id == Article.source_id,
+                    UserSubscription.user_id == current_user.id,
+                    UserSubscription.deleted_at.is_(None),
+                ),
+            )
             .outerjoin(
                 UserArticleState,
                 and_(
@@ -182,18 +203,25 @@ async def get_article_detail(
                     UserArticleState.user_id == current_user.id,
                 ),
             )
-            .where(Article.id == article_id, Article.summary_status == "completed")
+            .where(
+                Article.id == str(article_id),
+                Article.summary_status == "completed",
+                or_(
+                    UserSubscription.id.is_not(None),
+                    UserArticleState.is_bookmarked.is_(True),
+                ),
+            )
         )
     ).one_or_none()
 
     if row is None:
         raise AppError(status_code=404, code="NOT_FOUND", message="Article not found.")
 
-    art, summary, src, state = row
+    art, summary, src, sub, state = row
     return ArticleDetailResponse(
         id=str(art.id),
         source_id=str(art.source_id),
-        source_name=src.title,
+        source_name=(sub.custom_name if sub else None) or src.title,
         title=art.title,
         canonical_url=art.canonical_url,
         author=art.author,

@@ -7,9 +7,14 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.feeds import custom_feed_rate_limiter
-from app.core.url_safety import canonicalize_url, validate_external_url
-from app.db.models import RssSource, Topic
+from app.api.v1.feeds import (
+    MAX_CUSTOM_FEEDS_PER_USER,
+    custom_feed_rate_limiter,
+    opml_import_rate_limiter,
+)
+from app.api.v1.sync import resolve_feed_icon_url
+from app.core.url_safety import canonicalize_url, hash_url, sanitize_http_url, validate_external_url
+from app.db.models import RssSource, Topic, UserSubscription
 from app.db.seed import SeedFeed, SeedTopic, seed_catalog
 
 _SAMPLE_RSS = b"""<?xml version="1.0" encoding="UTF-8"?>
@@ -42,8 +47,10 @@ _SAMPLE_HTML_WITH_ALTERNATE = b"""<!doctype html>
 @pytest.fixture(autouse=True)
 def _reset_rate_limiter():
     custom_feed_rate_limiter.clear()
+    opml_import_rate_limiter.clear()
     yield
     custom_feed_rate_limiter.clear()
+    opml_import_rate_limiter.clear()
 
 
 async def test_seed_catalog_is_idempotent(db_session: AsyncSession) -> None:
@@ -322,3 +329,210 @@ async def test_opml_import_and_export_roundtrip(
     assert "application/xml" in exp_resp.headers["content-type"]
     assert "https://blog.example.org/rss.xml" in exp_resp.text
     assert "My Blog" in exp_resp.text
+
+
+@respx.mock
+async def test_opml_import_rate_limit_custom_quota_and_long_title(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_jwks,
+    monkeypatch,
+) -> None:
+    orig_validate = validate_external_url
+    monkeypatch.setattr(
+        "app.core.url_safety.validate_external_url",
+        lambda url, check_dns=True: orig_validate(url, check_dns=False),
+    )
+    monkeypatch.setattr(
+        "app.services.feed_validator.validate_external_url",
+        lambda url, check_dns=True: orig_validate(url, check_dns=False),
+    )
+
+    user_id = str(uuid4())
+    headers = {"Authorization": f"Bearer {mock_jwks(user_id=user_id)}"}
+    assert (await client.get("/api/v1/me", headers=headers)).status_code == 200
+
+    # Pre-seed 9 custom subscriptions for user + 1 existing non-curated source owned by another user
+    for idx in range(MAX_CUSTOM_FEEDS_PER_USER - 1):
+        u = canonicalize_url(f"https://custom-{idx}.example.org/rss.xml")
+        src = RssSource(
+            canonical_url=u,
+            url_hash=hash_url(u),
+            title=f"Custom {idx}",
+            is_curated=False,
+            subscriber_count=1,
+        )
+        db_session.add(src)
+        await db_session.flush()
+        db_session.add(UserSubscription(user_id=user_id, source_id=src.id, is_enabled=True))
+
+    shared_custom_url = "https://shared-custom.example.org/rss.xml"
+    shared_src = RssSource(
+        canonical_url=canonicalize_url(shared_custom_url),
+        url_hash=hash_url(canonicalize_url(shared_custom_url)),
+        title="Shared Custom",
+        is_curated=False,
+        subscriber_count=1,
+    )
+    db_session.add(shared_src)
+    await db_session.commit()
+
+    extra_custom_url = "https://extra-custom.example.org/rss.xml"
+    for url in (shared_custom_url, extra_custom_url):
+        respx.get(url).mock(
+            return_value=httpx.Response(
+                200, content=_SAMPLE_RSS, headers={"content-type": "application/rss+xml"}
+            )
+        )
+
+    long_title = "T" * 240
+    opml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <opml version="2.0">
+      <body>
+        <outline type="rss" text="{long_title}" xmlUrl="{shared_custom_url}" />
+        <outline type="rss" text="Over Quota" xmlUrl="{extra_custom_url}" />
+      </body>
+    </opml>
+    """
+
+    # 1st import: existing non-curated source uses the 10th custom slot; 2nd is skipped by cap
+    r1 = await client.post(
+        "/api/v1/subscriptions/import-opml", headers=headers, json={"opml_xml": opml}
+    )
+    assert r1.status_code == 200
+    assert r1.json() == {"added": 1, "skipped": 1, "invalid": []}
+
+    # Title was safely truncated to 160 chars
+    sub = (
+        await db_session.execute(
+            select(UserSubscription).where(
+                UserSubscription.user_id == user_id,
+                UserSubscription.source_id == shared_src.id,
+            )
+        )
+    ).scalar_one()
+    assert sub.custom_name is not None
+    assert len(sub.custom_name) == 160
+
+    # 2nd and 3rd imports allowed; 4th hits rate limit (429)
+    for _ in range(2):
+        r = await client.post(
+            "/api/v1/subscriptions/import-opml", headers=headers, json={"opml_xml": opml}
+        )
+        assert r.status_code == 200
+    r4 = await client.post(
+        "/api/v1/subscriptions/import-opml", headers=headers, json={"opml_xml": opml}
+    )
+    assert r4.status_code == 429
+    assert r4.json()["error"]["code"] == "RATE_LIMITED"
+
+
+async def test_malformed_uuids_rejected_cleanly(
+    client: AsyncClient,
+    mock_jwks,
+) -> None:
+    import base64
+    import json
+
+    headers = {"Authorization": f"Bearer {mock_jwks(user_id=str(uuid4()))}"}
+
+    r_sub = await client.post(
+        "/api/v1/subscriptions", headers=headers, json={"source_id": "not-a-uuid"}
+    )
+    assert r_sub.status_code == 422
+
+    r_patch = await client.patch(
+        "/api/v1/subscriptions/not-a-uuid", headers=headers, json={"is_enabled": False}
+    )
+    assert r_patch.status_code == 422
+
+    r_del = await client.delete("/api/v1/subscriptions/not-a-uuid", headers=headers)
+    assert r_del.status_code == 422
+
+    r_art_list = await client.get("/api/v1/articles?source_id=not-a-uuid", headers=headers)
+    assert r_art_list.status_code == 422
+
+    r_art_detail = await client.get("/api/v1/articles/not-a-uuid", headers=headers)
+    assert r_art_detail.status_code == 422
+
+    r_states = await client.post(
+        "/api/v1/article-states/batch",
+        headers=headers,
+        json={"updates": [{"article_id": "not-a-uuid", "is_read": True}]},
+    )
+    assert r_states.status_code == 422
+
+    bad_cursor = base64.urlsafe_b64encode(
+        json.dumps({"ts": "2026-12-05T00:00:00+00:00", "id": "not-a-uuid"}).encode("utf-8")
+    ).decode("ascii")
+    r_cursor = await client.get(f"/api/v1/articles?cursor={bad_cursor}", headers=headers)
+    assert r_cursor.status_code == 400
+    assert r_cursor.json()["error"]["code"] == "INVALID_CURSOR"
+
+
+def test_url_sanitization_blocks_non_http_and_data_schemes() -> None:
+    assert sanitize_http_url("javascript:alert(1)") is None
+    assert sanitize_http_url("data:image/svg+xml;base64,PHN2Zz4=") is None
+    assert (
+        sanitize_http_url("/favicon.ico", base_url="https://example.com/blog")
+        == "https://example.com/favicon.ico"
+    )
+    # data: and javascript: icon URLs fall back to Google Favicon URL
+    fallback = resolve_feed_icon_url(
+        "data:image/png;base64,AAAA",
+        "https://example.com",
+        "https://example.com/rss",
+    )
+    assert fallback == "https://www.google.com/s2/favicons?domain=example.com&sz=64"
+    assert (
+        resolve_feed_icon_url("javascript:alert(1)", None, "https://example.com/rss")
+        == "https://www.google.com/s2/favicons?domain=example.com&sz=64"
+    )
+
+
+async def test_replace_my_topics_respects_disabled_subscriptions_in_cap(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_jwks,
+) -> None:
+    await seed_catalog(db_session)
+    user_id = str(uuid4())
+    headers = {"Authorization": f"Bearer {mock_jwks(user_id=user_id)}"}
+    assert (await client.get("/api/v1/me", headers=headers)).status_code == 200
+
+    # Pre-seed 49 disabled non-deleted subscriptions (1 slot remaining out of 50)
+    for idx in range(49):
+        u = canonicalize_url(f"https://disabled-{idx}.example.org/rss.xml")
+        src = RssSource(
+            canonical_url=u,
+            url_hash=hash_url(u),
+            title=f"Disabled {idx}",
+            is_curated=False,
+            subscriber_count=0,
+        )
+        db_session.add(src)
+        await db_session.flush()
+        db_session.add(UserSubscription(user_id=user_id, source_id=src.id, is_enabled=False))
+    await db_session.commit()
+
+    # Selecting "ai" (4 default feeds) must only add 1 subscription, keeping total <= 50
+    resp = await client.put(
+        "/api/v1/me/topics",
+        headers=headers,
+        json={"topic_ids": ["ai"], "auto_subscribe_defaults": True},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["added_subscriptions"] == 1
+
+
+async def test_catalog_search_escapes_ilike_wildcards(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_jwks,
+) -> None:
+    await seed_catalog(db_session)
+    headers = {"Authorization": f"Bearer {mock_jwks(user_id=str(uuid4()))}"}
+
+    resp = await client.get("/api/v1/feeds/catalog", params={"q": "%"}, headers=headers)
+    assert resp.status_code == 200
+    assert resp.json() == []

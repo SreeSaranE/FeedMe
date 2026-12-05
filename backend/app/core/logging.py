@@ -43,6 +43,13 @@ class SecretRedactionFilter(logging.Filter):
         return True
 
 
+class RedactingFormatter(logging.Formatter):
+    """Formatter that scrubs secrets from both log messages and exception tracebacks."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(super().format(record))
+
+
 def configure_logging(level: str = "INFO") -> None:
     """Configure structured stdout logging with secret redaction."""
     root_logger = logging.getLogger()
@@ -50,7 +57,7 @@ def configure_logging(level: str = "INFO") -> None:
 
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(
-        logging.Formatter(
+        RedactingFormatter(
             fmt="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
             datefmt="%Y-%m-%dT%H:%M:%S%z",
         )
@@ -61,5 +68,5 @@ def configure_logging(level: str = "INFO") -> None:
     root_logger.addHandler(handler)
 
     # Silence verbose third-party HTTP client logs
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    for noisy_logger in ("httpx", "httpx2", "httpcore", "openai._base_client"):
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)

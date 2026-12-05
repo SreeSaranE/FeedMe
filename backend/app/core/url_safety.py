@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import ipaddress
 import socket
@@ -142,6 +143,28 @@ def hash_url(canonical_url: str) -> str:
     return hashlib.sha256(canonical_url.encode("utf-8")).hexdigest()
 
 
+def sanitize_http_url(
+    raw: str | None,
+    *,
+    base_url: str | None = None,
+    max_length: int = 1024,
+) -> str | None:
+    """Return a clean http(s) URL (resolving relative paths when base_url is set), else None."""
+    if not raw or not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+
+    candidate = urljoin(base_url, trimmed) if base_url else trimmed
+    parsed = urlparse(candidate)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return None
+    if len(candidate) > max_length:
+        return None
+    return candidate
+
+
 @dataclass(frozen=True, slots=True)
 class SafeFetchResult:
     final_url: str
@@ -162,18 +185,21 @@ async def safe_fetch_bytes(
     max_redirects: int = 5,
 ) -> SafeFetchResult:
     """Fetch a URL with hop-by-hop SSRF validation and a strict streaming byte cap."""
-    current_url = validate_external_url(url)
+    current_url = await asyncio.to_thread(validate_external_url, url)
     req_headers = {"User-Agent": DEFAULT_USER_AGENT, **(headers or {})}
 
     owns_client = client is None
+    req_timeout = httpx.Timeout(timeout_seconds)
     http_client = client or httpx.AsyncClient(
-        timeout=httpx.Timeout(timeout_seconds),
+        timeout=req_timeout,
         follow_redirects=False,
     )
 
     try:
         for _ in range(max_redirects + 1):
-            async with http_client.stream("GET", current_url, headers=req_headers) as response:
+            async with http_client.stream(
+                "GET", current_url, headers=req_headers, timeout=req_timeout
+            ) as response:
                 if response.status_code in (301, 302, 303, 307, 308):
                     location = response.headers.get("location")
                     if not location:
@@ -184,7 +210,7 @@ async def safe_fetch_bytes(
                         )
                     next_url = urljoin(current_url, location)
                     try:
-                        current_url = validate_external_url(next_url)
+                        current_url = await asyncio.to_thread(validate_external_url, next_url)
                     except ValueError as exc:
                         raise AppError(
                             status_code=400,

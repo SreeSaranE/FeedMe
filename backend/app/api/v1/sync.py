@@ -1,6 +1,5 @@
-import time
 from datetime import UTC, datetime, timedelta
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, urlparse
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
@@ -9,6 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.articles import decode_cursor, encode_cursor
 from app.core.auth import AuthenticatedUser, get_current_user
+from app.core.rate_limit import SlidingWindowRateLimiter
+from app.core.url_safety import sanitize_http_url
 from app.db.base import utc_now
 from app.db.models import (
     Article,
@@ -25,7 +26,9 @@ router = APIRouter(prefix="/api/v1/sync", tags=["Sync"])
 
 INITIAL_SYNC_LOOKBACK_DAYS = 14
 REFRESH_COOLDOWN_SECONDS = 30.0
-_last_refresh_by_user: dict[str, float] = {}
+refresh_rate_limiter = SlidingWindowRateLimiter(
+    max_requests=1, window_seconds=REFRESH_COOLDOWN_SECONDS
+)
 
 
 def resolve_feed_icon_url(
@@ -33,15 +36,11 @@ def resolve_feed_icon_url(
     site_url: str | None,
     canonical_url: str,
 ) -> str | None:
-    """Return explicit icon URL or derive a Google Favicon URL from the feed domain."""
+    """Return explicit HTTP(S) icon URL or derive a Google Favicon URL from the feed domain."""
     base = (site_url or canonical_url or "").strip()
-    if icon_url and icon_url.strip():
-        trimmed = icon_url.strip()
-        if trimmed.startswith(("http://", "https://", "data:")):
-            return trimmed
-        if base:
-            return urljoin(base, trimmed)
-        return trimmed
+    sanitized_icon = sanitize_http_url(icon_url, base_url=base or None)
+    if sanitized_icon:
+        return sanitized_icon
     if not base:
         return None
     parsed = urlparse(base if "://" in base else f"https://{base}")
@@ -122,17 +121,27 @@ async def incremental_sync(
     if since is not None:
         since_utc = since.replace(tzinfo=UTC) if since.tzinfo is None else since.astimezone(UTC)
 
-    # 1. Subscriptions (include tombstones on delta sync; omit deleted on initial sync)
-    sub_stmt = (
-        select(UserSubscription, RssSource)
-        .join(RssSource, RssSource.id == UserSubscription.source_id)
-        .where(UserSubscription.user_id == current_user.id)
-    )
-    if since_utc is not None:
-        sub_stmt = sub_stmt.where(UserSubscription.updated_at >= since_utc)
-    else:
-        sub_stmt = sub_stmt.where(UserSubscription.deleted_at.is_(None))
-    sub_rows = list((await db.execute(sub_stmt)).all())
+    # 1. Subscriptions (omit on cursor continuation pages; include RssSource metadata updates)
+    sub_rows: list[tuple[UserSubscription, RssSource]] = []
+    if cursor is None:
+        sub_stmt = (
+            select(UserSubscription, RssSource)
+            .join(RssSource, RssSource.id == UserSubscription.source_id)
+            .where(UserSubscription.user_id == current_user.id)
+        )
+        if since_utc is not None:
+            sub_stmt = sub_stmt.where(
+                or_(
+                    UserSubscription.updated_at >= since_utc,
+                    and_(
+                        UserSubscription.deleted_at.is_(None),
+                        RssSource.updated_at >= since_utc,
+                    ),
+                )
+            )
+        else:
+            sub_stmt = sub_stmt.where(UserSubscription.deleted_at.is_(None))
+        sub_rows = list((await db.execute(sub_stmt)).all())
 
     # 2. Summarized articles for user's active enabled subscriptions (keyset paginated)
     # For newly added or re-enabled subscriptions (UserSubscription.updated_at >= since),
@@ -188,11 +197,13 @@ async def incremental_sync(
         last_art = page_art_rows[-1][0]
         next_cursor = encode_cursor(last_art.updated_at, str(last_art.id))
 
-    # 3. User article states changed since `since`
-    state_stmt = select(UserArticleState).where(UserArticleState.user_id == current_user.id)
-    if since_utc is not None:
-        state_stmt = state_stmt.where(UserArticleState.updated_at >= since_utc)
-    state_rows = list((await db.execute(state_stmt)).scalars().all())
+    # 3. User article states changed since `since` (omit on cursor continuation pages)
+    state_rows: list[UserArticleState] = []
+    if cursor is None:
+        state_stmt = select(UserArticleState).where(UserArticleState.user_id == current_user.id)
+        if since_utc is not None:
+            state_stmt = state_stmt.where(UserArticleState.updated_at >= since_utc)
+        state_rows = list((await db.execute(state_stmt)).scalars().all())
 
     # 4. Lightweight processing telemetry for user's active enabled feeds
     active_source_ids = list(
@@ -320,16 +331,14 @@ async def trigger_user_feed_refresh(
     if not active_source_ids:
         return RefreshSyncResponse(queued_feeds=0, is_processing=False)
 
-    now_mono = time.monotonic()
-    last_ts = _last_refresh_by_user.get(current_user.id)
-    if last_ts is not None and (now_mono - last_ts) < REFRESH_COOLDOWN_SECONDS:
+    allowed, _ = refresh_rate_limiter.check(current_user.id)
+    if not allowed:
         return RefreshSyncResponse(
             queued_feeds=0,
             is_processing=coordinator.is_active_for(active_source_ids),
             rate_limited=True,
         )
 
-    _last_refresh_by_user[current_user.id] = now_mono
     sources_to_queue = await identify_sources_needing_work(db, active_source_ids)
     await db.commit()
     queued = coordinator.enqueue_sources(sources_to_queue)

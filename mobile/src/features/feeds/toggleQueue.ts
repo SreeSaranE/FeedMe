@@ -7,14 +7,16 @@ export interface ToggleQueueCallbacks<TResult> {
 }
 
 interface PendingEntry {
-  inFlight: boolean;
   desiredEnabled: boolean;
   lastConfirmedEnabled: boolean;
+  cancelled: boolean;
 }
 
 export interface FeedToggleQueue {
   toggle: (subscriptionId: string, nextEnabled: boolean, currentServerEnabled: boolean) => void;
   hasPending: (subscriptionId: string) => boolean;
+  cancel: (subscriptionId: string) => void;
+  dispose: () => void;
 }
 
 /**
@@ -26,50 +28,54 @@ export function createFeedToggleQueue<TResult>(
   callbacks: ToggleQueueCallbacks<TResult>
 ): FeedToggleQueue {
   const entries = new Map<string, PendingEntry>();
+  let disposed = false;
+
+  const isActive = (entry: PendingEntry) => !disposed && !entry.cancelled;
 
   const flush = async (subscriptionId: string, entry: PendingEntry): Promise<void> => {
-    try {
-      while (entry.desiredEnabled !== entry.lastConfirmedEnabled) {
-        const targetEnabled = entry.desiredEnabled;
-        try {
-          const result = await callbacks.updateRemote(subscriptionId, targetEnabled);
-          const confirmedEnabled = callbacks.getResultEnabled(result);
-          entry.lastConfirmedEnabled = confirmedEnabled;
+    while (isActive(entry) && entry.desiredEnabled !== entry.lastConfirmedEnabled) {
+      const targetEnabled = entry.desiredEnabled;
+      try {
+        const result = await callbacks.updateRemote(subscriptionId, targetEnabled);
+        if (!isActive(entry)) return;
+        const confirmedEnabled = callbacks.getResultEnabled(result);
+        entry.lastConfirmedEnabled = confirmedEnabled;
 
-          const userChangedWhileInFlight = entry.desiredEnabled !== targetEnabled;
-          const isSettled = !userChangedWhileInFlight || entry.desiredEnabled === confirmedEnabled;
-          callbacks.onConfirmed(subscriptionId, result, isSettled);
+        const userChangedWhileInFlight = entry.desiredEnabled !== targetEnabled;
+        const isSettled = !userChangedWhileInFlight || entry.desiredEnabled === confirmedEnabled;
+        callbacks.onConfirmed(subscriptionId, result, isSettled);
 
-          if (isSettled) {
-            entries.delete(subscriptionId);
-            callbacks.onOptimisticChange(subscriptionId, undefined);
-            return;
-          }
-        } catch (err) {
-          if (entry.desiredEnabled === entry.lastConfirmedEnabled) {
-            // User already toggled back to the last confirmed backend state.
-            entries.delete(subscriptionId);
-            callbacks.onOptimisticChange(subscriptionId, undefined);
-            return;
-          }
-
-          const revertTo = entry.lastConfirmedEnabled;
+        if (isSettled) {
           entries.delete(subscriptionId);
-          callbacks.onReverted(subscriptionId, revertTo, err);
           callbacks.onOptimisticChange(subscriptionId, undefined);
           return;
         }
-      }
+      } catch (err) {
+        if (!isActive(entry)) return;
+        if (entry.desiredEnabled === entry.lastConfirmedEnabled) {
+          // User already toggled back to the last confirmed backend state.
+          entries.delete(subscriptionId);
+          callbacks.onOptimisticChange(subscriptionId, undefined);
+          return;
+        }
 
+        const revertTo = entry.lastConfirmedEnabled;
+        entries.delete(subscriptionId);
+        callbacks.onReverted(subscriptionId, revertTo, err);
+        callbacks.onOptimisticChange(subscriptionId, undefined);
+        return;
+      }
+    }
+
+    if (isActive(entry)) {
       entries.delete(subscriptionId);
       callbacks.onOptimisticChange(subscriptionId, undefined);
-    } finally {
-      entry.inFlight = false;
     }
   };
 
   return {
     toggle(subscriptionId: string, nextEnabled: boolean, currentServerEnabled: boolean) {
+      if (disposed) return;
       const existing = entries.get(subscriptionId);
       if (existing) {
         if (existing.desiredEnabled === nextEnabled) return;
@@ -81,9 +87,9 @@ export function createFeedToggleQueue<TResult>(
       if (currentServerEnabled === nextEnabled) return;
 
       const entry: PendingEntry = {
-        inFlight: true,
         desiredEnabled: nextEnabled,
         lastConfirmedEnabled: currentServerEnabled,
+        cancelled: false,
       };
       entries.set(subscriptionId, entry);
       callbacks.onOptimisticChange(subscriptionId, nextEnabled);
@@ -92,6 +98,22 @@ export function createFeedToggleQueue<TResult>(
 
     hasPending(subscriptionId: string) {
       return entries.has(subscriptionId);
+    },
+
+    cancel(subscriptionId: string) {
+      const existing = entries.get(subscriptionId);
+      if (!existing) return;
+      existing.cancelled = true;
+      entries.delete(subscriptionId);
+      callbacks.onOptimisticChange(subscriptionId, undefined);
+    },
+
+    dispose() {
+      disposed = true;
+      for (const entry of entries.values()) {
+        entry.cancelled = true;
+      }
+      entries.clear();
     },
   };
 }

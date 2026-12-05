@@ -47,10 +47,17 @@ export function getFeedLogoUrl(feed: {
     if (trimmed.startsWith('data:')) {
       return trimmed;
     }
-    if (feed.url && (trimmed.startsWith('/') || !/^https?:\/\//i.test(trimmed))) {
-      return resolveRelativeUrl(trimmed, feed.url);
+    if (trimmed.startsWith('//')) {
+      return `https:${trimmed}`;
     }
-    return trimmed;
+    if (/^https?:\/\//i.test(trimmed)) {
+      return trimmed;
+    }
+    if (feed.url) {
+      const resolved = resolveRelativeUrl(trimmed, feed.url);
+      return /^https?:\/\//i.test(resolved) ? resolved : null;
+    }
+    return null;
   }
   if (!feed.url) return null;
   const domain = getDomainFromUrl(feed.url);

@@ -1,3 +1,4 @@
+import { requireOptionalNativeModule } from 'expo';
 import { Platform } from 'react-native';
 import type * as SQLiteType from 'expo-sqlite';
 
@@ -30,11 +31,45 @@ interface ArticleRow {
 
 const isWeb = Platform.OS === 'web';
 
-// Web fallback store (avoids expo-sqlite WASM/COOP/COEP requirement on Expo Web)
+let nativeSqliteAvailable: boolean | null = null;
+let warnedMissingSqlite = false;
+
+function warnMissingNativeSqlite(): void {
+  if (warnedMissingSqlite) return;
+  warnedMissingSqlite = true;
+  console.warn(
+    "[FeedMe DB] Native module 'ExpoSQLite' is unavailable in this runtime. " +
+      'Using in-memory fallback (data will not persist across restarts). ' +
+      'Run with an Expo Go app matching SDK 58 or a Development/EAS build that includes expo-sqlite.'
+  );
+}
+
+export function isNativeSQLiteAvailable(): boolean {
+  if (isWeb) return false;
+  if (nativeSqliteAvailable === null) {
+    try {
+      nativeSqliteAvailable = requireOptionalNativeModule('ExpoSQLite') != null;
+    } catch {
+      nativeSqliteAvailable = false;
+    }
+    if (!nativeSqliteAvailable) {
+      warnMissingNativeSqlite();
+    }
+  }
+  return nativeSqliteAvailable;
+}
+
+function shouldUseMemoryStore(): boolean {
+  return isWeb || !isNativeSQLiteAvailable();
+}
+
+// Fallback store for Expo Web (avoids WASM/COOP/COEP) and runtimes missing native ExpoSQLite
 const webArticles = new Map<string, Article>();
 const webSubscriptions = new Map<string, SyncSubscriptionItem>();
 const webMeta = new Map<string, string>();
 let webOutbox: (OutboxEntry & { created_at: number })[] = [];
+let memCustomCategories: CustomCategory[] = [];
+let memSubCategories: Record<string, string> = {};
 
 const WEB_CUSTOM_CATS_KEY = 'feedme_custom_categories';
 const WEB_SUB_CATS_KEY = 'feedme_subscription_categories';
@@ -48,10 +83,11 @@ function webLoadCustomCategories(): CustomCategory[] {
       // Ignore malformed storage
     }
   }
-  return [];
+  return [...memCustomCategories];
 }
 
 function webSaveCustomCategories(items: CustomCategory[]): void {
+  memCustomCategories = [...items];
   if (typeof localStorage !== 'undefined') {
     localStorage.setItem(WEB_CUSTOM_CATS_KEY, JSON.stringify(items));
   }
@@ -66,10 +102,11 @@ function webLoadSubCategories(): Record<string, string> {
       // Ignore malformed storage
     }
   }
-  return {};
+  return { ...memSubCategories };
 }
 
 function webSaveSubCategories(map: Record<string, string>): void {
+  memSubCategories = { ...map };
   if (typeof localStorage !== 'undefined') {
     localStorage.setItem(WEB_SUB_CATS_KEY, JSON.stringify(map));
   }
@@ -109,6 +146,27 @@ function webClearMeta(): void {
 }
 
 let dbPromise: Promise<SQLiteType.SQLiteDatabase> | null = null;
+let writeQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Serializes all SQLite write operations and transactions on the shared
+ * connection so concurrent sync/state-mutation/sign-out calls never overlap.
+ */
+function enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
+  const run = writeQueue.then(task, task);
+  writeQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+function runWriteTransaction(
+  db: SQLiteType.SQLiteDatabase,
+  fn: () => Promise<void>
+): Promise<void> {
+  return enqueueWrite(() => db.withTransactionAsync(fn));
+}
 
 function generateId(): string {
   const webCrypto = globalThis.crypto;
@@ -126,82 +184,118 @@ function generateId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+const SCHEMA_VERSION = 2;
+
 async function initSchema(db: SQLiteType.SQLiteDatabase): Promise<void> {
   await db.execAsync(`
     PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 5000;
     PRAGMA foreign_keys = ON;
-
-    CREATE TABLE IF NOT EXISTS articles (
-      id TEXT PRIMARY KEY NOT NULL,
-      source_id TEXT NOT NULL,
-      source_name TEXT NOT NULL,
-      title TEXT NOT NULL,
-      canonical_url TEXT NOT NULL,
-      published_at TEXT NOT NULL,
-      image_url TEXT,
-      category TEXT,
-      bullet_summary TEXT NOT NULL,
-      significance TEXT NOT NULL,
-      is_read INTEGER NOT NULL DEFAULT 0,
-      is_bookmarked INTEGER NOT NULL DEFAULT 0,
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_local_articles_published
-      ON articles (published_at DESC);
-
-    CREATE INDEX IF NOT EXISTS idx_local_articles_flags
-      ON articles (is_read, is_bookmarked);
-
-    CREATE INDEX IF NOT EXISTS idx_local_articles_source
-      ON articles (source_id);
-
-    CREATE TABLE IF NOT EXISTS subscriptions (
-      id TEXT PRIMARY KEY NOT NULL,
-      source_id TEXT NOT NULL,
-      title TEXT NOT NULL,
-      custom_name TEXT,
-      icon_url TEXT,
-      default_topic_id TEXT,
-      is_enabled INTEGER NOT NULL DEFAULT 1,
-      status TEXT NOT NULL DEFAULT 'active',
-      deleted_at TEXT,
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_local_subscriptions_source
-      ON subscriptions (source_id, is_enabled);
-
-    CREATE TABLE IF NOT EXISTS sync_meta (
-      key TEXT PRIMARY KEY NOT NULL,
-      value TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS sync_outbox (
-      id TEXT PRIMARY KEY NOT NULL,
-      article_id TEXT NOT NULL,
-      is_read INTEGER,
-      is_bookmarked INTEGER,
-      client_updated_at TEXT NOT NULL,
-      idempotency_key TEXT NOT NULL,
-      created_at INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS custom_categories (
-      id TEXT PRIMARY KEY NOT NULL,
-      name TEXT NOT NULL COLLATE NOCASE UNIQUE,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS subscription_categories (
-      subscription_id TEXT PRIMARY KEY NOT NULL,
-      category_name TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
   `);
+
+  const versionRow = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
+  const currentVersion = versionRow?.user_version ?? 0;
+
+  if (currentVersion < 1) {
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS articles (
+        id TEXT PRIMARY KEY NOT NULL,
+        source_id TEXT NOT NULL,
+        source_name TEXT NOT NULL,
+        title TEXT NOT NULL,
+        canonical_url TEXT NOT NULL,
+        published_at TEXT NOT NULL,
+        image_url TEXT,
+        category TEXT,
+        bullet_summary TEXT NOT NULL,
+        significance TEXT NOT NULL,
+        is_read INTEGER NOT NULL DEFAULT 0,
+        is_bookmarked INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_local_articles_published
+        ON articles (published_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_local_articles_flags
+        ON articles (is_read, is_bookmarked);
+
+      CREATE INDEX IF NOT EXISTS idx_local_articles_source
+        ON articles (source_id);
+
+      CREATE TABLE IF NOT EXISTS subscriptions (
+        id TEXT PRIMARY KEY NOT NULL,
+        source_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        custom_name TEXT,
+        icon_url TEXT,
+        default_topic_id TEXT,
+        is_enabled INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'active',
+        deleted_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_local_subscriptions_source
+        ON subscriptions (source_id, is_enabled);
+
+      CREATE TABLE IF NOT EXISTS sync_meta (
+        key TEXT PRIMARY KEY NOT NULL,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS sync_outbox (
+        id TEXT PRIMARY KEY NOT NULL,
+        article_id TEXT NOT NULL,
+        is_read INTEGER,
+        is_bookmarked INTEGER,
+        client_updated_at TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS custom_categories (
+        id TEXT PRIMARY KEY NOT NULL,
+        name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS subscription_categories (
+        subscription_id TEXT PRIMARY KEY NOT NULL,
+        category_name TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+  }
+
+  if (currentVersion < 2) {
+    await db.execAsync(`
+      CREATE INDEX IF NOT EXISTS idx_local_articles_category
+        ON articles (category);
+
+      CREATE INDEX IF NOT EXISTS idx_local_articles_read_published
+        ON articles (is_read, published_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_local_articles_read_source
+        ON articles (is_read, source_id);
+
+      CREATE INDEX IF NOT EXISTS idx_sync_outbox_article
+        ON sync_outbox (article_id);
+
+      CREATE INDEX IF NOT EXISTS idx_sync_outbox_created
+        ON sync_outbox (created_at ASC);
+    `);
+  }
+
+  if (currentVersion < SCHEMA_VERSION) {
+    await db.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+  }
 }
 
 export async function getLocalDb(): Promise<SQLiteType.SQLiteDatabase> {
+  if (!isNativeSQLiteAvailable()) {
+    throw new Error("Native module 'ExpoSQLite' is unavailable in this runtime.");
+  }
   if (!dbPromise) {
     dbPromise = (async () => {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -210,6 +304,11 @@ export async function getLocalDb(): Promise<SQLiteType.SQLiteDatabase> {
       await initSchema(db);
       return db;
     })().catch((err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.includes('ExpoSQLite')) {
+        nativeSqliteAvailable = false;
+        warnMissingNativeSqlite();
+      }
       dbPromise = null;
       throw err;
     });
@@ -249,33 +348,42 @@ export async function queryLocalArticles(params: {
   filter: 'all' | 'unread' | 'bookmarked' | 'read';
   topicId?: string | null;
   sourceId?: string | null;
+  sourceIds?: string[] | null;
   searchQuery?: string;
   limit?: number;
 }): Promise<Article[]> {
   const limit = params.limit ?? 200;
 
-  if (isWeb) {
-    const disabledSourceIds = new Set(
+  if (params.sourceIds && params.sourceIds.length === 0) {
+    return [];
+  }
+
+  if (shouldUseMemoryStore()) {
+    const activeSourceIds = new Set(
       Array.from(webSubscriptions.values())
-        .filter((s) => !s.is_enabled)
+        .filter((s) => s.is_enabled && !s.deleted_at)
         .map((s) => s.source_id)
     );
-    const topicSourceIds = params.topicId
-      ? new Set(
-          Array.from(webSubscriptions.values())
-            .filter((s) => s.is_enabled && !s.deleted_at && s.default_topic_id === params.topicId)
-            .map((s) => s.source_id)
-        )
-      : null;
+    const allowedSourceIds = params.sourceIds ? new Set(params.sourceIds) : null;
+    const topicSourceIds =
+      !allowedSourceIds && params.topicId
+        ? new Set(
+            Array.from(webSubscriptions.values())
+              .filter((s) => s.is_enabled && !s.deleted_at && s.default_topic_id === params.topicId)
+              .map((s) => s.source_id)
+          )
+        : null;
     const q = params.searchQuery?.trim().toLowerCase() ?? '';
     return Array.from(webArticles.values())
       .filter((a) => {
-        if (!a.is_bookmarked && disabledSourceIds.has(a.source_id)) return false;
+        if (!a.is_bookmarked && !activeSourceIds.has(a.source_id)) return false;
         if (params.filter === 'unread' && a.is_read) return false;
         if (params.filter === 'read' && !a.is_read) return false;
         if (params.filter === 'bookmarked' && !a.is_bookmarked) return false;
         if (params.sourceId && a.source_id !== params.sourceId) return false;
+        if (allowedSourceIds && !allowedSourceIds.has(a.source_id)) return false;
         if (
+          !allowedSourceIds &&
           params.topicId &&
           a.category !== params.topicId &&
           !topicSourceIds?.has(a.source_id)
@@ -297,7 +405,7 @@ export async function queryLocalArticles(params: {
 
   const db = await getLocalDb();
   const clauses: string[] = [
-    '(is_bookmarked = 1 OR NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.source_id = articles.source_id AND s.is_enabled = 0))',
+    '(is_bookmarked = 1 OR EXISTS (SELECT 1 FROM subscriptions s WHERE s.source_id = articles.source_id AND s.is_enabled = 1 AND s.deleted_at IS NULL))',
   ];
   const args: (string | number)[] = [];
 
@@ -314,7 +422,11 @@ export async function queryLocalArticles(params: {
     args.push(params.sourceId);
   }
 
-  if (params.topicId) {
+  if (params.sourceIds && params.sourceIds.length > 0) {
+    const placeholders = params.sourceIds.map(() => '?').join(',');
+    clauses.push(`source_id IN (${placeholders})`);
+    args.push(...params.sourceIds);
+  } else if (params.topicId) {
     clauses.push(
       '(category = ? OR EXISTS (SELECT 1 FROM subscriptions s WHERE s.source_id = articles.source_id AND s.default_topic_id = ? AND s.is_enabled = 1 AND s.deleted_at IS NULL))'
     );
@@ -355,7 +467,7 @@ interface SubscriptionRow {
 }
 
 export async function queryLocalSubscriptions(): Promise<SyncSubscriptionItem[]> {
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
     return Array.from(webSubscriptions.values())
       .filter((s) => s.is_enabled && !s.deleted_at)
       .sort((a, b) => (a.custom_name || a.title).localeCompare(b.custom_name || b.title));
@@ -384,14 +496,14 @@ export async function queryLocalSubscriptions(): Promise<SyncSubscriptionItem[]>
 export async function queryLocalUnreadCountsBySource(): Promise<Record<string, number>> {
   const counts: Record<string, number> = {};
 
-  if (isWeb) {
-    const disabledSourceIds = new Set(
+  if (shouldUseMemoryStore()) {
+    const activeSourceIds = new Set(
       Array.from(webSubscriptions.values())
-        .filter((s) => !s.is_enabled)
+        .filter((s) => s.is_enabled && !s.deleted_at)
         .map((s) => s.source_id)
     );
     for (const art of webArticles.values()) {
-      if (!art.is_read && !disabledSourceIds.has(art.source_id)) {
+      if (!art.is_read && activeSourceIds.has(art.source_id)) {
         counts[art.source_id] = (counts[art.source_id] ?? 0) + 1;
       }
     }
@@ -403,9 +515,11 @@ export async function queryLocalUnreadCountsBySource(): Promise<Record<string, n
     `SELECT source_id, COUNT(*) AS cnt
      FROM articles
      WHERE is_read = 0
-       AND NOT EXISTS (
+       AND EXISTS (
          SELECT 1 FROM subscriptions s
-         WHERE s.source_id = articles.source_id AND s.is_enabled = 0
+         WHERE s.source_id = articles.source_id
+           AND s.is_enabled = 1
+           AND s.deleted_at IS NULL
        )
      GROUP BY source_id`
   );
@@ -416,7 +530,7 @@ export async function queryLocalUnreadCountsBySource(): Promise<Record<string, n
 }
 
 export async function getLocalArticleById(articleId: string): Promise<Article | null> {
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
     return webArticles.get(articleId) ?? null;
   }
   const db = await getLocalDb();
@@ -427,7 +541,7 @@ export async function getLocalArticleById(articleId: string): Promise<Article | 
 }
 
 export async function getSyncMeta(key: string): Promise<string | null> {
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
     return webGetMeta(key);
   }
   const db = await getLocalDb();
@@ -439,23 +553,30 @@ export async function getSyncMeta(key: string): Promise<string | null> {
 }
 
 export async function setSyncMeta(key: string, value: string): Promise<void> {
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
     webSetMeta(key, value);
     return;
   }
   const db = await getLocalDb();
-  await db.runAsync(
-    `INSERT INTO sync_meta (key, value) VALUES (?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    [key, value]
+  await enqueueWrite(() =>
+    db.runAsync(
+      `INSERT INTO sync_meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      [key, value]
+    )
   );
 }
 
 export async function upsertSyncDelta(delta: SyncResponse, saveCursor: boolean): Promise<void> {
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
     for (const sub of delta.subscriptions) {
       if (sub.deleted_at) {
         webSubscriptions.delete(sub.id);
+        const subCats = webLoadSubCategories();
+        if (sub.id in subCats) {
+          delete subCats[sub.id];
+          webSaveSubCategories(subCats);
+        }
         for (const [artId, art] of webArticles.entries()) {
           if (art.source_id === sub.source_id && !art.is_bookmarked) {
             webArticles.delete(artId);
@@ -492,10 +613,13 @@ export async function upsertSyncDelta(delta: SyncResponse, saveCursor: boolean):
   }
 
   const db = await getLocalDb();
-  await db.withTransactionAsync(async () => {
+  await runWriteTransaction(db, async () => {
     for (const sub of delta.subscriptions) {
       if (sub.deleted_at) {
         await db.runAsync('DELETE FROM subscriptions WHERE id = ?', [sub.id]);
+        await db.runAsync('DELETE FROM subscription_categories WHERE subscription_id = ?', [
+          sub.id,
+        ]);
         await db.runAsync(
           'DELETE FROM articles WHERE source_id = ? AND is_bookmarked = 0',
           [sub.source_id]
@@ -593,7 +717,7 @@ export async function applyLocalArticleState(
   const outboxId = generateId();
   const idempotencyKey = generateId();
 
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
     const existing = webArticles.get(articleId);
     if (existing) {
       webArticles.set(articleId, {
@@ -615,7 +739,7 @@ export async function applyLocalArticleState(
   }
 
   const db = await getLocalDb();
-  await db.withTransactionAsync(async () => {
+  await runWriteTransaction(db, async () => {
     if (patch.is_read !== undefined && patch.is_bookmarked !== undefined) {
       await db.runAsync(
         'UPDATE articles SET is_read = ?, is_bookmarked = ? WHERE id = ?',
@@ -651,35 +775,38 @@ export async function applyLocalArticleState(
 }
 
 export async function readOutbox(limit = 50): Promise<OutboxEntry[]> {
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
     return webOutbox.slice(0, limit).map(({ created_at: _c, ...rest }) => rest);
   }
   const db = await getLocalDb();
   return db.getAllAsync<OutboxEntry>(
-    'SELECT id, article_id, is_read, is_bookmarked, client_updated_at, idempotency_key FROM sync_outbox ORDER BY created_at ASC LIMIT ?',
+    'SELECT id, article_id, is_read, is_bookmarked, client_updated_at, idempotency_key FROM sync_outbox ORDER BY created_at ASC, rowid ASC LIMIT ?',
     [limit]
   );
 }
 
 export async function deleteOutboxIds(ids: string[]): Promise<void> {
   if (!ids.length) return;
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
     const idSet = new Set(ids);
     webOutbox = webOutbox.filter((row) => !idSet.has(row.id));
     return;
   }
   const db = await getLocalDb();
   const placeholders = ids.map(() => '?').join(',');
-  await db.runAsync(`DELETE FROM sync_outbox WHERE id IN (${placeholders})`, ids);
+  await enqueueWrite(() =>
+    db.runAsync(`DELETE FROM sync_outbox WHERE id IN (${placeholders})`, ids)
+  );
 }
 
 export async function pruneOldLocalArticles(retentionDays: number): Promise<void> {
   const days = Math.max(7, Math.min(90, Math.floor(retentionDays)));
   const cutoffIso = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
 
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
+    const pendingOutboxIds = new Set(webOutbox.map((row) => row.article_id));
     for (const [id, art] of webArticles.entries()) {
-      if (!art.is_bookmarked && art.published_at < cutoffIso) {
+      if (!art.is_bookmarked && art.published_at < cutoffIso && !pendingOutboxIds.has(id)) {
         webArticles.delete(id);
       }
     }
@@ -687,17 +814,19 @@ export async function pruneOldLocalArticles(retentionDays: number): Promise<void
   }
 
   const db = await getLocalDb();
-  await db.runAsync(
-    `DELETE FROM articles
-     WHERE is_bookmarked = 0
-       AND published_at < ?
-       AND NOT EXISTS (SELECT 1 FROM sync_outbox o WHERE o.article_id = articles.id)`,
-    [cutoffIso]
+  await enqueueWrite(() =>
+    db.runAsync(
+      `DELETE FROM articles
+       WHERE is_bookmarked = 0
+         AND published_at < ?
+         AND NOT EXISTS (SELECT 1 FROM sync_outbox o WHERE o.article_id = articles.id)`,
+      [cutoffIso]
+    )
   );
 }
 
 export async function clearLocalDatabase(): Promise<void> {
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
     webArticles.clear();
     webSubscriptions.clear();
     webOutbox = [];
@@ -707,7 +836,7 @@ export async function clearLocalDatabase(): Promise<void> {
     return;
   }
   const db = await getLocalDb();
-  await db.withTransactionAsync(async () => {
+  await runWriteTransaction(db, async () => {
     await db.runAsync('DELETE FROM sync_outbox');
     await db.runAsync('DELETE FROM sync_meta');
     await db.runAsync('DELETE FROM subscriptions');
@@ -718,7 +847,7 @@ export async function clearLocalDatabase(): Promise<void> {
 }
 
 export async function listCustomCategories(): Promise<CustomCategory[]> {
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
     return webLoadCustomCategories().sort((a, b) => a.name.localeCompare(b.name));
   }
   const db = await getLocalDb();
@@ -734,7 +863,7 @@ export async function createCustomCategory(rawName: string): Promise<CustomCateg
   }
   const nowIso = new Date().toISOString();
 
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
     const current = webLoadCustomCategories();
     const existing = current.find((c) => c.name.toLowerCase() === name.toLowerCase());
     if (existing) return existing;
@@ -744,18 +873,20 @@ export async function createCustomCategory(rawName: string): Promise<CustomCateg
   }
 
   const db = await getLocalDb();
-  const existing = await db.getFirstAsync<CustomCategory>(
-    'SELECT id, name, created_at FROM custom_categories WHERE name = ? COLLATE NOCASE',
-    [name]
-  );
-  if (existing) return existing;
+  return enqueueWrite(async () => {
+    const existing = await db.getFirstAsync<CustomCategory>(
+      'SELECT id, name, created_at FROM custom_categories WHERE name = ? COLLATE NOCASE',
+      [name]
+    );
+    if (existing) return existing;
 
-  const created: CustomCategory = { id: generateId(), name, created_at: nowIso };
-  await db.runAsync(
-    'INSERT INTO custom_categories (id, name, created_at) VALUES (?, ?, ?)',
-    [created.id, created.name, created.created_at]
-  );
-  return created;
+    const created: CustomCategory = { id: generateId(), name, created_at: nowIso };
+    await db.runAsync(
+      'INSERT INTO custom_categories (id, name, created_at) VALUES (?, ?, ?)',
+      [created.id, created.name, created.created_at]
+    );
+    return created;
+  });
 }
 
 export async function renameCustomCategory(id: string, rawName: string): Promise<CustomCategory> {
@@ -764,7 +895,7 @@ export async function renameCustomCategory(id: string, rawName: string): Promise
     throw new Error('Category name cannot be empty.');
   }
 
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
     const current = webLoadCustomCategories();
     const target = current.find((c) => c.id === id);
     if (!target) throw new Error('Category not found.');
@@ -789,31 +920,33 @@ export async function renameCustomCategory(id: string, rawName: string): Promise
   }
 
   const db = await getLocalDb();
-  const target = await db.getFirstAsync<CustomCategory>(
-    'SELECT id, name, created_at FROM custom_categories WHERE id = ?',
-    [id]
-  );
-  if (!target) throw new Error('Category not found.');
-
-  const conflict = await db.getFirstAsync<CustomCategory>(
-    'SELECT id, name, created_at FROM custom_categories WHERE id != ? AND name = ? COLLATE NOCASE',
-    [id, name]
-  );
-  if (conflict) throw new Error(`Category "${conflict.name}" already exists.`);
-
-  const nowIso = new Date().toISOString();
-  await db.withTransactionAsync(async () => {
-    await db.runAsync('UPDATE custom_categories SET name = ? WHERE id = ?', [name, id]);
-    await db.runAsync(
-      'UPDATE subscription_categories SET category_name = ?, updated_at = ? WHERE category_name = ? COLLATE NOCASE',
-      [name, nowIso, target.name]
+  return enqueueWrite(async () => {
+    const target = await db.getFirstAsync<CustomCategory>(
+      'SELECT id, name, created_at FROM custom_categories WHERE id = ?',
+      [id]
     );
+    if (!target) throw new Error('Category not found.');
+
+    const conflict = await db.getFirstAsync<CustomCategory>(
+      'SELECT id, name, created_at FROM custom_categories WHERE id != ? AND name = ? COLLATE NOCASE',
+      [id, name]
+    );
+    if (conflict) throw new Error(`Category "${conflict.name}" already exists.`);
+
+    const nowIso = new Date().toISOString();
+    await db.withTransactionAsync(async () => {
+      await db.runAsync('UPDATE custom_categories SET name = ? WHERE id = ?', [name, id]);
+      await db.runAsync(
+        'UPDATE subscription_categories SET category_name = ?, updated_at = ? WHERE category_name = ? COLLATE NOCASE',
+        [name, nowIso, target.name]
+      );
+    });
+    return { ...target, name };
   });
-  return { ...target, name };
 }
 
 export async function deleteCustomCategory(id: string): Promise<void> {
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
     const current = webLoadCustomCategories();
     const target = current.find((c) => c.id === id);
     if (!target) return;
@@ -832,23 +965,25 @@ export async function deleteCustomCategory(id: string): Promise<void> {
   }
 
   const db = await getLocalDb();
-  const target = await db.getFirstAsync<CustomCategory>(
-    'SELECT id, name, created_at FROM custom_categories WHERE id = ?',
-    [id]
-  );
-  if (!target) return;
-
-  await db.withTransactionAsync(async () => {
-    await db.runAsync('DELETE FROM custom_categories WHERE id = ?', [id]);
-    await db.runAsync(
-      'DELETE FROM subscription_categories WHERE category_name = ? COLLATE NOCASE',
-      [target.name]
+  await enqueueWrite(async () => {
+    const target = await db.getFirstAsync<CustomCategory>(
+      'SELECT id, name, created_at FROM custom_categories WHERE id = ?',
+      [id]
     );
+    if (!target) return;
+
+    await db.withTransactionAsync(async () => {
+      await db.runAsync('DELETE FROM custom_categories WHERE id = ?', [id]);
+      await db.runAsync(
+        'DELETE FROM subscription_categories WHERE category_name = ? COLLATE NOCASE',
+        [target.name]
+      );
+    });
   });
 }
 
 export async function getSubscriptionCategoryMap(): Promise<Record<string, string>> {
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
     return webLoadSubCategories();
   }
   const db = await getLocalDb();
@@ -868,7 +1003,7 @@ export async function setSubscriptionCategory(
 ): Promise<void> {
   const cleaned = categoryName?.trim() || null;
 
-  if (isWeb) {
+  if (shouldUseMemoryStore()) {
     const subMap = webLoadSubCategories();
     if (cleaned) {
       subMap[subscriptionId] = cleaned;
@@ -881,19 +1016,23 @@ export async function setSubscriptionCategory(
 
   const db = await getLocalDb();
   if (!cleaned) {
-    await db.runAsync('DELETE FROM subscription_categories WHERE subscription_id = ?', [
-      subscriptionId,
-    ]);
+    await enqueueWrite(() =>
+      db.runAsync('DELETE FROM subscription_categories WHERE subscription_id = ?', [
+        subscriptionId,
+      ])
+    );
     return;
   }
 
   const nowIso = new Date().toISOString();
-  await db.runAsync(
-    `INSERT INTO subscription_categories (subscription_id, category_name, updated_at)
-     VALUES (?, ?, ?)
-     ON CONFLICT(subscription_id) DO UPDATE SET
-       category_name = excluded.category_name,
-       updated_at = excluded.updated_at`,
-    [subscriptionId, cleaned, nowIso]
+  await enqueueWrite(() =>
+    db.runAsync(
+      `INSERT INTO subscription_categories (subscription_id, category_name, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(subscription_id) DO UPDATE SET
+         category_name = excluded.category_name,
+         updated_at = excluded.updated_at`,
+      [subscriptionId, cleaned, nowIso]
+    )
   );
 }

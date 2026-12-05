@@ -9,7 +9,7 @@ import type { UserProfile } from '../types';
 import { supabase } from './supabase';
 
 interface NativeGoogleSigninModule {
-  configure: (options: { webClientId?: string }) => void;
+  configure: (options: { webClientId?: string; iosClientId?: string }) => void;
   hasPlayServices: () => Promise<boolean>;
   signIn: () => Promise<{ type?: string; data?: { idToken?: string | null } | null }>;
   signOut: () => Promise<null>;
@@ -58,8 +58,12 @@ function ensureGoogleConfigured(): NativeGoogleSigninModule | null {
   if (!googleSignin) return null;
   if (!googleConfigured) {
     const webClientId = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID;
-    if (webClientId) {
-      googleSignin.configure({ webClientId });
+    const iosClientId = process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID;
+    if (webClientId || iosClientId) {
+      googleSignin.configure({
+        ...(webClientId ? { webClientId } : {}),
+        ...(iosClientId ? { iosClientId } : {}),
+      });
       googleConfigured = true;
     }
   }
@@ -69,6 +73,8 @@ function ensureGoogleConfigured(): NativeGoogleSigninModule | null {
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const queryClient = useQueryClient();
   const prevUserIdRef = useRef<string | null>(null);
+  const authEventSeqRef = useRef(0);
+  const ensureDbPromiseRef = useRef<Promise<void> | null>(null);
   const refreshProfilePromiseRef = useRef<Promise<UserProfile | null> | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
@@ -82,12 +88,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const ensureLocalDbForUser = useCallback(
     async (userId: string) => {
-      const lastUserId = await getSyncMeta('last_user_id').catch(() => null);
-      if (lastUserId && lastUserId !== userId) {
-        await clearLocalDatabase().catch(() => undefined);
-        queryClient.clear();
+      const work = (async () => {
+        const lastUserId = await getSyncMeta('last_user_id').catch(() => null);
+        if (lastUserId && lastUserId !== userId) {
+          await clearLocalDatabase().catch(() => undefined);
+          queryClient.clear();
+        }
+        await setSyncMeta('last_user_id', userId).catch(() => undefined);
+      })();
+      ensureDbPromiseRef.current = work;
+      try {
+        await work;
+      } finally {
+        if (ensureDbPromiseRef.current === work) {
+          ensureDbPromiseRef.current = null;
+        }
       }
-      await setSyncMeta('last_user_id', userId).catch(() => undefined);
     },
     [queryClient]
   );
@@ -96,17 +112,41 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (refreshProfilePromiseRef.current) {
       return refreshProfilePromiseRef.current;
     }
-    const promise = (async () => {
+    const expectedSeq = authEventSeqRef.current;
+    const expectedUserId = prevUserIdRef.current;
+    let promise: Promise<UserProfile | null> | null = null;
+    promise = (async () => {
       try {
+        if (ensureDbPromiseRef.current) {
+          await ensureDbPromiseRef.current;
+        }
+        if (
+          authEventSeqRef.current !== expectedSeq ||
+          (expectedUserId !== null && prevUserIdRef.current !== expectedUserId)
+        ) {
+          return null;
+        }
         const next = await apiClient.getMe();
+        if (
+          authEventSeqRef.current !== expectedSeq ||
+          (expectedUserId !== null && prevUserIdRef.current !== expectedUserId) ||
+          (expectedUserId !== null && next.id && next.id !== expectedUserId)
+        ) {
+          return null;
+        }
         setProfile(next);
         setOnboardingCompleted(next.onboarding_completed);
+        setSyncMeta('auto_sync_on_start', next.auto_sync_on_start ? 'true' : 'false').catch(
+          () => undefined
+        );
         return next;
       } catch {
         // Offline or waking up: keep cached onboarding state without locking user out
         return null;
       } finally {
-        refreshProfilePromiseRef.current = null;
+        if (refreshProfilePromiseRef.current === promise) {
+          refreshProfilePromiseRef.current = null;
+        }
       }
     })();
     refreshProfilePromiseRef.current = promise;
@@ -121,16 +161,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       .getSession()
       .then(async ({ data }) => {
         if (!mounted) return;
+        const seq = authEventSeqRef.current;
         const initialUserId = data.session?.user?.id ?? null;
         prevUserIdRef.current = initialUserId;
         if (data.session && initialUserId) {
           // Ensure local SQLite is isolated for this user BEFORE exposing session to SyncProvider
           await ensureLocalDbForUser(initialUserId);
-          if (!mounted) return;
+          if (!mounted || seq !== authEventSeqRef.current) return;
           setSession(data.session);
           // Hydrate cached onboarding status immediately so offline returning users enter (app) without waiting on getMe()
           const cachedOnboarding = await getSyncMeta('onboarding_completed').catch(() => null);
-          if (mounted && cachedOnboarding === 'true') {
+          if (!mounted || seq !== authEventSeqRef.current) return;
+          if (cachedOnboarding === 'true') {
             setOnboardingCompletedState(true);
             setIsLoading(false);
             void refreshProfile();
@@ -140,7 +182,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         } else {
           setSession(data.session);
         }
-        if (mounted) setIsLoading(false);
+        if (mounted && seq === authEventSeqRef.current) setIsLoading(false);
       })
       .catch(() => {
         if (mounted) setIsLoading(false);
@@ -150,6 +192,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (event === 'INITIAL_SESSION') {
         return;
       }
+      if (event === 'TOKEN_REFRESHED' && nextSession) {
+        setSession(nextSession);
+        return;
+      }
+
       const nextUserId = nextSession?.user?.id ?? null;
       const switchedUser =
         nextUserId !== null &&
@@ -158,32 +205,42 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       prevUserIdRef.current = nextUserId;
 
       if (!nextSession) {
+        authEventSeqRef.current += 1;
+        refreshProfilePromiseRef.current = null;
         setSession(null);
         setProfile(null);
         setOnboardingCompletedState(false);
         queryClient.clear();
-        return;
-      }
-
-      if (event === 'TOKEN_REFRESHED') {
-        setSession(nextSession);
+        void clearLocalDatabase().catch(() => undefined);
         return;
       }
 
       if (switchedUser) {
+        authEventSeqRef.current += 1;
+        refreshProfilePromiseRef.current = null;
         setProfile(null);
         setOnboardingCompletedState(false);
         queryClient.clear();
       }
+
+      const seq = authEventSeqRef.current;
 
       void (async () => {
         if (nextUserId) {
           // Isolate SQLite before exposing new user's session to SyncProvider
           await ensureLocalDbForUser(nextUserId);
         }
-        if (!mounted) return;
+        if (!mounted || seq !== authEventSeqRef.current) return;
+        const nextProfile = await refreshProfile();
+        if (!mounted || seq !== authEventSeqRef.current) return;
+        if (!nextProfile) {
+          const cachedOnboarding = await getSyncMeta('onboarding_completed').catch(() => null);
+          if (!mounted || seq !== authEventSeqRef.current) return;
+          if (cachedOnboarding === 'true') {
+            setOnboardingCompletedState(true);
+          }
+        }
         setSession(nextSession);
-        await refreshProfile();
       })();
     });
 
@@ -282,6 +339,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
         }
       } finally {
+        authEventSeqRef.current += 1;
+        refreshProfilePromiseRef.current = null;
         await clearLocalDatabase().catch(() => undefined);
         queryClient.clear();
         prevUserIdRef.current = null;

@@ -1,63 +1,52 @@
 import React from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Text, View, StyleSheet } from 'react-native';
 import { useRouter } from 'expo-router';
-import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
-
-import { radius, spacing, type, useTheme } from '../../theme';
+import { StepShell, PrimaryButton } from '../../features/onboarding/StepShell';
+import { useTheme, spacing, type } from '../../theme';
 
 export default function WelcomeScreen() {
-  const { colors } = useTheme();
   const router = useRouter();
+  const { colors } = useTheme();
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: colors.background }]}>
-      <View style={styles.content}>
-        <View style={[styles.iconBadge, { backgroundColor: colors.surface }]}>
-          <Ionicons name="sparkles" size={32} color={colors.accent} />
+    <StepShell
+      step={0}
+      title={
+        <View style={styles.header}>
+          <Text style={[type.label, styles.brand, { color: colors.textSecondary }]}>FeedMe</Text>
+          <Text
+            style={[type.title, styles.title, { color: colors.text }]}
+            accessibilityRole="header"
+          >
+            A little less scrolling,{'\n'}a lot more knowing.
+          </Text>
         </View>
-        <Text style={[type.title, { color: colors.text }]}>Welcome to FeedMe</Text>
-        <Text style={[type.body, { color: colors.textSecondary }]}>
-          Pick the topics you care about. Our servers fetch and summarize your feeds automatically—no
-          API keys or manual setup needed.
-        </Text>
-      </View>
-
-      <View style={styles.footer}>
-        <Pressable
-          onPress={() => router.push('/topics')}
-          style={[styles.button, { backgroundColor: colors.accent }]}
-        >
-          <Text style={[type.label, { color: colors.onAccent }]}>Choose Topics</Text>
-        </Pressable>
-      </View>
-    </SafeAreaView>
+      }
+      subtitle="All your favorite reads, in one place. Discover interesting stories, catch up on what matters, and let AI do the summarizing for you."
+      footer={
+        <PrimaryButton label="Let's get started" onPress={() => router.push('/topics')} />
+      }
+    >
+      <View style={styles.spacer} />
+    </StepShell>
   );
 }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1 },
-  content: {
+  header: {
+    gap: spacing.xs,
+  },
+  brand: {
+    fontSize: 14,
+    fontWeight: '600',
+    letterSpacing: 0.5,
+  },
+  title: {
+    lineHeight: 36,
+    letterSpacing: -0.5,
+    marginTop: spacing.xs,
+  },
+  spacer: {
     flex: 1,
-    justifyContent: 'center',
-    paddingHorizontal: spacing.lg,
-    gap: spacing.md,
-  },
-  iconBadge: {
-    width: 64,
-    height: 64,
-    borderRadius: radius.md,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  footer: {
-    paddingHorizontal: spacing.lg,
-    paddingBottom: spacing.lg,
-  },
-  button: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: spacing.sm + 6,
-    borderRadius: radius.md,
   },
 });

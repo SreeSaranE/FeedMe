@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { View, StyleSheet, Pressable, Animated, AccessibilityInfo } from 'react-native';
+import { View, StyleSheet, Pressable, Animated } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePathname, useRouter } from 'expo-router';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useTheme, spacing } from '../../theme';
+import { useReduceMotion } from '../transitions/useReduceMotion';
 import { ProgressDots } from './ProgressDots';
-import { stepFromPathname, BAR_HEIGHT, TOTAL_STEPS } from './steps';
+import { stepFromPathname, BAR_HEIGHT, ONBOARDING_ROUTES, TOTAL_STEPS } from './steps';
 
 // Fixed top bar overlay for the onboarding wizard: stationary during slide transitions,
 // with an easing progress bar and back button fade/scale.
@@ -15,27 +16,9 @@ export const OnboardingTopBar: React.FC = () => {
   const router = useRouter();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
-  const [reduceMotion, setReduceMotion] = useState(false);
+  const reduceMotion = useReduceMotion();
 
   const [anim] = useState(() => new Animated.Value(step > 0 ? 1 : 0));
-
-  useEffect(() => {
-    let mounted = true;
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((enabled) => {
-        if (mounted) setReduceMotion(enabled);
-      })
-      .catch(() => {});
-
-    const sub = AccessibilityInfo.addEventListener('reduceMotionChanged', (enabled: boolean) => {
-      setReduceMotion(enabled);
-    });
-
-    return () => {
-      mounted = false;
-      sub?.remove?.();
-    };
-  }, []);
 
   useEffect(() => {
     const animation = Animated.timing(anim, {
@@ -72,8 +55,15 @@ export const OnboardingTopBar: React.FC = () => {
           <Animated.View style={{ opacity: anim, transform: [{ scale }] }}>
             <Pressable
               onPress={() => {
+                if (step === TOTAL_STEPS - 1) {
+                  // From /finish (already signed in), return to /topics rather than /login
+                  router.replace('/topics');
+                  return;
+                }
                 if (router.canGoBack()) {
                   router.back();
+                } else if (step > 0) {
+                  router.replace(ONBOARDING_ROUTES[step - 1]);
                 }
               }}
               disabled={step === 0}

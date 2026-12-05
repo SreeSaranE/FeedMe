@@ -29,7 +29,12 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
       {actionLabel && onAction ? (
         <Pressable
           onPress={onAction}
-          style={[styles.button, { backgroundColor: colors.accent }]}
+          accessibilityRole="button"
+          accessibilityLabel={actionLabel}
+          style={({ pressed }) => [
+            styles.button,
+            { backgroundColor: colors.accent, opacity: pressed ? 0.8 : 1 },
+          ]}
         >
           <Text style={[type.label, { color: colors.onAccent }]}>{actionLabel}</Text>
         </Pressable>

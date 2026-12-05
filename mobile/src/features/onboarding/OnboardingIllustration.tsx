@@ -9,7 +9,7 @@ interface Props {
 
 export const OnboardingIllustration: React.FC<Props> = ({ step }) => {
   const { width: W, height: H } = useWindowDimensions();
-  const { scheme } = useTheme();
+  const { colors } = useTheme();
 
   // Exactly matching edge junction heights between consecutive screens
   const YA = H * 0.146; // Step 0 upper exit -> Step 1 upper entrance (~15% from top)
@@ -18,8 +18,8 @@ export const OnboardingIllustration: React.FC<Props> = ({ step }) => {
   const YD = H * 0.295; // Step 2 upper exit -> Step 3 upper entrance (~30% from top)
   const YE = H * 0.375; // Step 2 mid exit   -> Step 3 mid entrance   (~37% from top)
 
-  // Subtle light/grey line color in both light and dark modes
-  const strokeColor = scheme === 'dark' ? '#3F3F46' : '#D4D4D8';
+  // Subtle theme-aligned line color in both light and dark modes
+  const strokeColor = colors.separator;
   const strokeOpacity = 0.9;
   const strokeWidth = 2.4;
 
@@ -55,7 +55,15 @@ export const OnboardingIllustration: React.FC<Props> = ({ step }) => {
   const paths = getPaths();
 
   return (
-    <Svg width={W} height={H} style={StyleSheet.absoluteFill} pointerEvents="none">
+    <Svg
+      width={W}
+      height={H}
+      style={StyleSheet.absoluteFill}
+      pointerEvents="none"
+      accessible={false}
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+    >
       {paths.map((d, index) => (
         <Path
           key={index}

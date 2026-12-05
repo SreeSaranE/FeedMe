@@ -2,7 +2,7 @@ import React from 'react';
 import { Text, View, StyleSheet } from 'react-native';
 import { useRouter } from 'expo-router';
 import { StepShell, PrimaryButton } from '../../features/onboarding/StepShell';
-import { useTheme, spacing, type } from '../../theme';
+import { useTheme, spacing, type, fonts } from '../../theme';
 
 export default function WelcomeScreen() {
   const router = useRouter();
@@ -37,8 +37,8 @@ const styles = StyleSheet.create({
     gap: spacing.xs,
   },
   brand: {
+    fontFamily: fonts.semiBold,
     fontSize: 14,
-    fontWeight: '600',
     letterSpacing: 0.5,
   },
   title: {

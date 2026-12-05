@@ -7,9 +7,7 @@ interface OnboardingState {
   limitHit: boolean;
 }
 
-type Action =
-  | { type: 'toggleTopic'; id: string }
-  | { type: 'reset'; topics?: string[] };
+type Action = { type: 'toggleTopic'; id: string };
 
 function reducer(state: OnboardingState, action: Action): OnboardingState {
   switch (action.type) {
@@ -17,17 +15,11 @@ function reducer(state: OnboardingState, action: Action): OnboardingState {
       const { selected, limitHit } = toggleTopicSelection(state.selectedTopics, action.id);
       return { selectedTopics: selected, limitHit };
     }
-    case 'reset':
-      return {
-        selectedTopics: action.topics ?? [...DEFAULT_TOPIC_IDS],
-        limitHit: false,
-      };
   }
 }
 
 interface OnboardingValue extends OnboardingState {
   toggleTopic: (id: string) => void;
-  resetTopics: (topics?: string[]) => void;
 }
 
 const OnboardingContext = createContext<OnboardingValue | null>(null);
@@ -45,7 +37,6 @@ export const OnboardingProvider: React.FC<{
     () => ({
       ...state,
       toggleTopic: (id: string) => dispatch({ type: 'toggleTopic', id }),
-      resetTopics: (topics?: string[]) => dispatch({ type: 'reset', topics }),
     }),
     [state]
   );

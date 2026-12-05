@@ -11,7 +11,7 @@ interface Props {
   onCard?: boolean;
 }
 
-function safeIconName(name: string): keyof typeof Ionicons.glyphMap {
+export function safeIconName(name: string): keyof typeof Ionicons.glyphMap {
   if (name in Ionicons.glyphMap) {
     return name as keyof typeof Ionicons.glyphMap;
   }
@@ -26,6 +26,7 @@ export const TopicChip: React.FC<Props> = ({ topic, selected, onPress, onCard })
     <Pressable
       onPress={() => onPress(topic.id)}
       accessibilityRole="button"
+      accessibilityLabel={topic.label}
       accessibilityState={{ selected }}
       style={({ pressed }) => [
         styles.chip,
@@ -36,7 +37,9 @@ export const TopicChip: React.FC<Props> = ({ topic, selected, onPress, onCard })
       ]}
     >
       <Ionicons name={safeIconName(topic.icon)} size={18} color={fg} />
-      <Text style={[type.label, { color: fg }]}>{topic.label}</Text>
+      <Text style={[type.label, styles.label, { color: fg }]} numberOfLines={1}>
+        {topic.label}
+      </Text>
     </Pressable>
   );
 };
@@ -47,7 +50,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: spacing.sm,
     paddingHorizontal: spacing.md,
-    height: 44,
+    paddingVertical: spacing.sm,
+    minHeight: 44,
+    maxWidth: '100%',
     borderRadius: radius.full,
+  },
+  label: {
+    flexShrink: 1,
   },
 });

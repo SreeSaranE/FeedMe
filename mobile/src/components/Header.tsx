@@ -34,6 +34,10 @@ export const ActionBar: React.FC<ActionBarProps> = ({
   ];
 
   const countText = `${articleCount} article${articleCount === 1 ? '' : 's'}`;
+  const clampedProgress =
+    progressPercent != null && Number.isFinite(progressPercent)
+      ? Math.max(0, Math.min(100, progressPercent))
+      : null;
 
   return (
     <View style={[styles.bar, { backgroundColor: colors.background }]}>
@@ -76,7 +80,7 @@ export const ActionBar: React.FC<ActionBarProps> = ({
           disabled={isSyncing}
           accessibilityRole="button"
           accessibilityLabel="Sync feeds"
-          accessibilityState={{ busy: isSyncing }}
+          accessibilityState={{ busy: isSyncing, disabled: isSyncing }}
         >
           {isSyncing ? (
             <ActivityIndicator size="small" color={colors.textSecondary} />
@@ -86,10 +90,19 @@ export const ActionBar: React.FC<ActionBarProps> = ({
         </Pressable>
       </View>
 
-      {progressPercent != null && (
-        <View style={[styles.track, { backgroundColor: colors.separator }]}>
+      {clampedProgress != null && (
+        <View
+          style={[styles.track, { backgroundColor: colors.separator }]}
+          accessible
+          accessibilityRole="progressbar"
+          accessibilityLabel="Sync progress"
+          accessibilityValue={{ min: 0, max: 100, now: Math.round(clampedProgress) }}
+        >
           <View
-            style={[styles.trackFill, { width: `${progressPercent}%`, backgroundColor: colors.accent }]}
+            style={[
+              styles.trackFill,
+              { width: `${clampedProgress}%`, backgroundColor: colors.accent },
+            ]}
           />
         </View>
       )}
@@ -101,7 +114,8 @@ const styles = StyleSheet.create({
   bar: {
     flexDirection: 'row',
     alignItems: 'center',
-    height: 52,
+    minHeight: 52,
+    paddingVertical: spacing.xs,
     paddingLeft: spacing.xs,
     paddingRight: spacing.xs,
   },
@@ -117,7 +131,7 @@ const styles = StyleSheet.create({
   track: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 2 },
   trackFill: { height: '100%' },
   iconButton: {
-    width: 40,
+    width: 44,
     height: 44,
     alignItems: 'center',
     justifyContent: 'center',

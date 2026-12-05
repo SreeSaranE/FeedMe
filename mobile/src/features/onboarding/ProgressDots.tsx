@@ -1,32 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { View, StyleSheet, Animated, Easing, AccessibilityInfo } from 'react-native';
+import { View, StyleSheet, Animated, Easing } from 'react-native';
 import { useTheme, spacing } from '../../theme';
+import { useReduceMotion } from '../transitions/useReduceMotion';
 
 export const ProgressDots: React.FC<{ step: number; total: number }> = ({ step, total }) => {
-  const { colors, scheme } = useTheme();
-  const [reduceMotion, setReduceMotion] = useState(false);
+  const { colors } = useTheme();
+  const reduceMotion = useReduceMotion();
 
-  const [anims] = useState(() =>
+  const [anims, setAnims] = useState(() =>
     Array.from({ length: total }, (_, i) => new Animated.Value(i === step ? 1 : 0))
   );
-
-  useEffect(() => {
-    let mounted = true;
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((enabled) => {
-        if (mounted) setReduceMotion(enabled);
-      })
-      .catch(() => {});
-
-    const sub = AccessibilityInfo.addEventListener('reduceMotionChanged', (enabled: boolean) => {
-      setReduceMotion(enabled);
-    });
-
-    return () => {
-      mounted = false;
-      sub?.remove?.();
-    };
-  }, []);
+  if (anims.length !== total) {
+    setAnims(Array.from({ length: total }, (_, i) => new Animated.Value(i === step ? 1 : 0)));
+  }
 
   useEffect(() => {
     const animation = Animated.parallel(
@@ -51,7 +37,9 @@ export const ProgressDots: React.FC<{ step: number; total: number }> = ({ step, 
     <View
       style={styles.row}
       accessible
+      accessibilityRole="progressbar"
       accessibilityLabel={`Step ${step + 1} of ${total}`}
+      accessibilityValue={{ min: 1, max: total, now: step + 1 }}
       accessibilityLiveRegion="polite"
     >
       {anims.map((anim, i) => {
@@ -70,11 +58,11 @@ export const ProgressDots: React.FC<{ step: number; total: number }> = ({ step, 
               { width },
               isActive && { backgroundColor: colors.text },
               isCompleted && {
-                backgroundColor: scheme === 'dark' ? '#71717A' : '#A1A1AA',
+                backgroundColor: colors.textTertiary,
               },
               !isActive &&
                 !isCompleted && {
-                  backgroundColor: scheme === 'dark' ? '#27272A' : '#E4E4E7',
+                  backgroundColor: colors.separator,
                 },
             ]}
           />

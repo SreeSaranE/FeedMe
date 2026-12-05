@@ -8,7 +8,7 @@ const palettes = {
     card: '#FFFFFF',
     text: '#111113',
     textSecondary: '#6B6B73',
-    textTertiary: '#9A9AA2',
+    textTertiary: '#6D6D76',
     separator: '#E4E4E7',
     accent: '#2563EB',
     onAccent: '#FFFFFF',
@@ -21,7 +21,7 @@ const palettes = {
     card: '#18181B',
     text: '#F4F4F5',
     textSecondary: '#A1A1AA',
-    textTertiary: '#71717A',
+    textTertiary: '#8E8E93',
     separator: '#27272A',
     accent: '#60A5FA',
     onAccent: '#0B0C10',
@@ -66,6 +66,7 @@ export const type = {
   title: {
     fontFamily: fonts.bold,
     fontSize: 28,
+    lineHeight: 34,
     ...webWeight('700'),
     letterSpacing: -0.5,
   },
@@ -90,11 +91,13 @@ export const type = {
   label: {
     fontFamily: fonts.medium,
     fontSize: 15,
+    lineHeight: 20,
     ...webWeight('500'),
   },
   caption: {
     fontFamily: fonts.regular,
     fontSize: 13,
+    lineHeight: 18,
     ...webWeight('400'),
   },
 };

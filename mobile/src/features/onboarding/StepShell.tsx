@@ -11,7 +11,7 @@ import {
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { useTheme, spacing, radius, type } from '../../theme';
+import { useTheme, spacing, radius, type, fonts } from '../../theme';
 import { OnboardingIllustration } from './OnboardingIllustration';
 import { BAR_HEIGHT } from './steps';
 
@@ -36,7 +36,7 @@ export const StepShell: React.FC<ShellProps> = ({ step, title, subtitle, childre
       <SafeAreaView style={styles.flex} edges={['bottom', 'left', 'right']}>
         <KeyboardAvoidingView
           style={[styles.flex, { paddingTop: insets.top + BAR_HEIGHT }]}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         >
           <ScrollView
             style={styles.flex}
@@ -94,6 +94,7 @@ export const PrimaryButton: React.FC<ButtonProps> = ({
       onPress={onPress}
       disabled={inactive}
       accessibilityRole="button"
+      accessibilityLabel={label}
       accessibilityState={{ disabled: !!inactive, busy: !!loading }}
       style={({ pressed }) => [
         styles.primary,
@@ -117,22 +118,35 @@ export const PrimaryButton: React.FC<ButtonProps> = ({
   );
 };
 
-export const SecondaryButton: React.FC<ButtonProps> = ({ label, onPress, disabled, icon }) => {
+export const SecondaryButton: React.FC<ButtonProps> = ({
+  label,
+  onPress,
+  disabled,
+  loading,
+  icon,
+}) => {
   const { colors } = useTheme();
+  const inactive = disabled || loading;
 
   return (
     <Pressable
       onPress={onPress}
-      disabled={disabled}
+      disabled={inactive}
       accessibilityRole="button"
-      style={({ pressed }) => [styles.secondary, { opacity: disabled ? 0.4 : pressed ? 0.6 : 1 }]}
+      accessibilityLabel={label}
+      accessibilityState={{ disabled: !!inactive, busy: !!loading }}
+      style={({ pressed }) => [styles.secondary, { opacity: inactive ? 0.4 : pressed ? 0.6 : 1 }]}
     >
-      <View style={styles.buttonRow}>
-        <Text style={[type.label, { color: colors.textSecondary, fontWeight: '500' }]}>
-          {label}
-        </Text>
-        {icon ? <Ionicons name={icon} size={16} color={colors.textSecondary} /> : null}
-      </View>
+      {loading ? (
+        <ActivityIndicator color={colors.textSecondary} />
+      ) : (
+        <View style={styles.buttonRow}>
+          <Text style={[type.label, { color: colors.textSecondary }]}>
+            {label}
+          </Text>
+          {icon ? <Ionicons name={icon} size={16} color={colors.textSecondary} /> : null}
+        </View>
+      )}
     </Pressable>
   );
 };
@@ -154,7 +168,9 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
   },
   primary: {
-    height: 52,
+    minHeight: 52,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
     borderRadius: radius.md,
     borderCurve: 'continuous',
     alignItems: 'center',
@@ -162,7 +178,7 @@ const styles = StyleSheet.create({
     width: '100%',
   },
   primaryLabel: {
-    fontWeight: '600',
+    fontFamily: fonts.semiBold,
     fontSize: 16,
   },
   buttonRow: {
@@ -172,7 +188,9 @@ const styles = StyleSheet.create({
     gap: spacing.xs + 2,
   },
   secondary: {
-    height: 44,
+    minHeight: 44,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
     alignItems: 'center',
     justifyContent: 'center',
     width: '100%',

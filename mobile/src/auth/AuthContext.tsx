@@ -11,7 +11,7 @@ import { supabase } from './supabase';
 interface NativeGoogleSigninModule {
   configure: (options: { webClientId?: string }) => void;
   hasPlayServices: () => Promise<boolean>;
-  signIn: () => Promise<{ data?: { idToken?: string | null } }>;
+  signIn: () => Promise<{ type?: string; data?: { idToken?: string | null } | null }>;
   signOut: () => Promise<null>;
 }
 
@@ -69,6 +69,7 @@ function ensureGoogleConfigured(): NativeGoogleSigninModule | null {
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const queryClient = useQueryClient();
   const prevUserIdRef = useRef<string | null>(null);
+  const refreshProfilePromiseRef = useRef<Promise<UserProfile | null> | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -79,16 +80,37 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setSyncMeta('onboarding_completed', done ? 'true' : 'false').catch(() => undefined);
   }, []);
 
+  const ensureLocalDbForUser = useCallback(
+    async (userId: string) => {
+      const lastUserId = await getSyncMeta('last_user_id').catch(() => null);
+      if (lastUserId && lastUserId !== userId) {
+        await clearLocalDatabase().catch(() => undefined);
+        queryClient.clear();
+      }
+      await setSyncMeta('last_user_id', userId).catch(() => undefined);
+    },
+    [queryClient]
+  );
+
   const refreshProfile = useCallback(async (): Promise<UserProfile | null> => {
-    try {
-      const next = await apiClient.getMe();
-      setProfile(next);
-      setOnboardingCompleted(next.onboarding_completed);
-      return next;
-    } catch {
-      // Offline or waking up: keep cached onboarding state without locking user out
-      return null;
+    if (refreshProfilePromiseRef.current) {
+      return refreshProfilePromiseRef.current;
     }
+    const promise = (async () => {
+      try {
+        const next = await apiClient.getMe();
+        setProfile(next);
+        setOnboardingCompleted(next.onboarding_completed);
+        return next;
+      } catch {
+        // Offline or waking up: keep cached onboarding state without locking user out
+        return null;
+      } finally {
+        refreshProfilePromiseRef.current = null;
+      }
+    })();
+    refreshProfilePromiseRef.current = promise;
+    return promise;
   }, [setOnboardingCompleted]);
 
   useEffect(() => {
@@ -99,14 +121,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       .getSession()
       .then(async ({ data }) => {
         if (!mounted) return;
-        setSession(data.session);
-        if (data.session) {
-          // Hydrate cached onboarding status immediately so offline returning users stay in (app)
+        const initialUserId = data.session?.user?.id ?? null;
+        prevUserIdRef.current = initialUserId;
+        if (data.session && initialUserId) {
+          // Ensure local SQLite is isolated for this user BEFORE exposing session to SyncProvider
+          await ensureLocalDbForUser(initialUserId);
+          if (!mounted) return;
+          setSession(data.session);
+          // Hydrate cached onboarding status immediately so offline returning users enter (app) without waiting on getMe()
           const cachedOnboarding = await getSyncMeta('onboarding_completed').catch(() => null);
           if (mounted && cachedOnboarding === 'true') {
             setOnboardingCompletedState(true);
+            setIsLoading(false);
+            void refreshProfile();
+            return;
           }
           await refreshProfile();
+        } else {
+          setSession(data.session);
         }
         if (mounted) setIsLoading(false);
       })
@@ -114,21 +146,45 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (mounted) setIsLoading(false);
       });
 
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      const nextUserId = nextSession?.user?.id ?? null;
-      if (prevUserIdRef.current !== null && prevUserIdRef.current !== nextUserId) {
-        queryClient.clear();
+    const { data: listener } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (event === 'INITIAL_SESSION') {
+        return;
       }
+      const nextUserId = nextSession?.user?.id ?? null;
+      const switchedUser =
+        nextUserId !== null &&
+        prevUserIdRef.current !== null &&
+        prevUserIdRef.current !== nextUserId;
       prevUserIdRef.current = nextUserId;
 
-      setSession(nextSession);
       if (!nextSession) {
+        setSession(null);
         setProfile(null);
         setOnboardingCompletedState(false);
         queryClient.clear();
-      } else {
-        refreshProfile().catch(() => undefined);
+        return;
       }
+
+      if (event === 'TOKEN_REFRESHED') {
+        setSession(nextSession);
+        return;
+      }
+
+      if (switchedUser) {
+        setProfile(null);
+        setOnboardingCompletedState(false);
+        queryClient.clear();
+      }
+
+      void (async () => {
+        if (nextUserId) {
+          // Isolate SQLite before exposing new user's session to SyncProvider
+          await ensureLocalDbForUser(nextUserId);
+        }
+        if (!mounted) return;
+        setSession(nextSession);
+        await refreshProfile();
+      })();
     });
 
     const appStateSub = AppState.addEventListener('change', (state) => {
@@ -144,7 +200,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       listener.subscription.unsubscribe();
       appStateSub.remove();
     };
-  }, [refreshProfile, queryClient]);
+  }, [refreshProfile, ensureLocalDbForUser, queryClient]);
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {
     const { error } = await supabase.auth.signInWithPassword({
@@ -180,7 +236,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     await googleSignin.hasPlayServices();
-    const response = await googleSignin.signIn();
+    let response: { type?: string; data?: { idToken?: string | null } | null };
+    try {
+      response = await googleSignin.signIn();
+    } catch (err: unknown) {
+      const code = (err as { code?: string | number } | null)?.code;
+      if (code === 'SIGN_IN_CANCELLED' || code === '12501' || code === 12501 || code === -5) {
+        return;
+      }
+      throw err;
+    }
+    if (response?.type === 'cancelled') {
+      return;
+    }
     const idToken = response.data?.idToken;
     if (!idToken) {
       throw new Error('Google Sign-In did not return an ID token.');
@@ -193,28 +261,46 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (error) throw new Error(error.message);
   }, []);
 
-  const signOut = useCallback(async () => {
-    try {
-      const googleSignin = getGoogleSignin();
-      if (googleSignin && googleConfigured) {
-        await googleSignin.signOut();
+  const performSignOut = useCallback(
+    async (localOnly: boolean) => {
+      try {
+        try {
+          const googleSignin = getGoogleSignin();
+          if (googleSignin && googleConfigured) {
+            await googleSignin.signOut();
+          }
+        } catch {
+          // Ignore Google SDK sign-out errors if user signed in via email
+        }
+
+        if (localOnly) {
+          await supabase.auth.signOut({ scope: 'local' }).catch(() => undefined);
+        } else {
+          const { error } = await supabase.auth.signOut();
+          if (error) {
+            await supabase.auth.signOut({ scope: 'local' }).catch(() => undefined);
+          }
+        }
+      } finally {
+        await clearLocalDatabase().catch(() => undefined);
+        queryClient.clear();
+        prevUserIdRef.current = null;
+        setSession(null);
+        setProfile(null);
+        setOnboardingCompletedState(false);
       }
-    } catch {
-      // Ignore Google SDK sign-out errors if user signed in via email
-    }
-    const { error } = await supabase.auth.signOut();
-    if (error) throw new Error(error.message);
-    await clearLocalDatabase().catch(() => undefined);
-    queryClient.clear();
-    prevUserIdRef.current = null;
-    setProfile(null);
-    setOnboardingCompletedState(false);
-  }, [queryClient]);
+    },
+    [queryClient]
+  );
+
+  const signOut = useCallback(async () => {
+    await performSignOut(false);
+  }, [performSignOut]);
 
   const deleteAccount = useCallback(async () => {
     await apiClient.deleteMe();
-    await signOut();
-  }, [signOut]);
+    await performSignOut(true);
+  }, [performSignOut]);
 
   const value = useMemo<AuthContextValue>(
     () => ({

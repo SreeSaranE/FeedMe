@@ -3,14 +3,25 @@ import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import { createClient } from '@supabase/supabase-js';
 
-// Stay safely below expo-secure-store's 2,048-byte per-key limit
-const CHUNK_SIZE = 1500;
+// 500 UTF-16 code units guarantees <= 2,000 UTF-8 bytes (even with 4-byte emoji),
+// staying safely below Android expo-secure-store's 2,048-byte per-key limit.
+const CHUNK_SIZE = 500;
 
 const countKey = (key: string) => `${key}.__chunks`;
 const chunkKey = (key: string, index: number) => `${key}.__chunk.${index}`;
 
+async function safeGetItem(key: string): Promise<string | null> {
+  try {
+    return await SecureStore.getItemAsync(key);
+  } catch {
+    // Android Keystore decryption can fail after backup/restore or key invalidation
+    await SecureStore.deleteItemAsync(key).catch(() => undefined);
+    return null;
+  }
+}
+
 async function getChunkCount(key: string): Promise<number> {
-  const raw = await SecureStore.getItemAsync(countKey(key));
+  const raw = await safeGetItem(countKey(key));
   if (!raw) return 0;
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
@@ -26,14 +37,17 @@ const ExpoSecureStoreAdapter = {
     if (count > 0) {
       const parts: string[] = [];
       for (let i = 0; i < count; i += 1) {
-        const part = await SecureStore.getItemAsync(chunkKey(key, i));
-        if (part === null) return null;
+        const part = await safeGetItem(chunkKey(key, i));
+        if (part === null) {
+          await ExpoSecureStoreAdapter.removeItem(key).catch(() => undefined);
+          return null;
+        }
         parts.push(part);
       }
       return parts.join('');
     }
 
-    return SecureStore.getItemAsync(key);
+    return safeGetItem(key);
   },
 
   setItem: async (key: string, value: string): Promise<void> => {

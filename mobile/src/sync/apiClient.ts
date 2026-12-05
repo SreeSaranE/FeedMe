@@ -50,6 +50,21 @@ async function getAccessToken(): Promise<string | null> {
   return data.session?.access_token ?? null;
 }
 
+let inFlightRefresh: Promise<string | null> | null = null;
+
+async function refreshAccessTokenOnce(): Promise<string | null> {
+  if (!inFlightRefresh) {
+    inFlightRefresh = supabase.auth
+      .refreshSession()
+      .then(({ data }) => data.session?.access_token ?? null)
+      .catch(() => null)
+      .finally(() => {
+        inFlightRefresh = null;
+      });
+  }
+  return inFlightRefresh;
+}
+
 interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
@@ -95,8 +110,8 @@ async function request<T>(path: string, options: RequestOptions = {}, retried = 
   }
 
   if (response.status === 401 && !retried) {
-    const { data } = await supabase.auth.refreshSession();
-    if (data.session?.access_token) {
+    const refreshedToken = await refreshAccessTokenOnce();
+    if (refreshedToken) {
       return request<T>(path, options, true);
     }
   }

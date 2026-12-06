@@ -1,5 +1,3 @@
-import base64
-import json
 from datetime import datetime
 from uuid import UUID
 
@@ -10,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import AuthenticatedUser, get_current_user
 from app.core.errors import AppError
+from app.core.pagination import decode_cursor, encode_cursor, escape_ilike
 from app.db.models import (
     Article,
     ArticleSummary,
@@ -48,26 +47,6 @@ class ArticlePageResponse(BaseModel):
     items: list[ArticleItemResponse]
     has_more: bool
     next_cursor: str | None
-
-
-def encode_cursor(ts: datetime, item_id: str) -> str:
-    raw = json.dumps({"ts": ts.isoformat(), "id": item_id}).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii")
-
-
-def decode_cursor(cursor: str) -> tuple[datetime, str]:
-    try:
-        raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
-        data = json.loads(raw)
-        ts = datetime.fromisoformat(data["ts"])
-        item_id = str(UUID(str(data["id"])))
-        return ts, item_id
-    except Exception as exc:
-        raise AppError(
-            status_code=400,
-            code="INVALID_CURSOR",
-            message="Pagination cursor is malformed.",
-        ) from exc
 
 
 @router.get("", response_model=ArticlePageResponse)
@@ -129,7 +108,7 @@ async def list_articles(
     if bookmarked_only:
         stmt = stmt.where(UserArticleState.is_bookmarked.is_(True))
     if q and q.strip():
-        escaped_q = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        escaped_q = escape_ilike(q)
         pattern = f"%{escaped_q}%"
         stmt = stmt.where(
             Article.title.ilike(pattern, escape="\\")
@@ -206,6 +185,7 @@ async def get_article_detail(
             .where(
                 Article.id == str(article_id),
                 Article.summary_status == "completed",
+                ArticleSummary.is_substantive.is_(True),
                 or_(
                     UserSubscription.id.is_not(None),
                     UserArticleState.is_bookmarked.is_(True),

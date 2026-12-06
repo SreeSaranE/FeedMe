@@ -3,15 +3,15 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.me import _get_or_create_profile
 from app.core.auth import AuthenticatedUser, get_current_user
 from app.db.base import utc_now
-from app.db.models import Article, UserArticleState
+from app.db.models import Article, UserArticleState, UserSubscription
 from app.db.session import get_db
+from app.services.profile_service import get_or_create_profile
 
 router = APIRouter(prefix="/api/v1/article-states", tags=["Article States"])
 
@@ -47,12 +47,42 @@ async def batch_upsert_article_states(
     db: AsyncSession = Depends(get_db),
 ) -> BatchArticleStateResponse:
     """Idempotent batch upsert of read/bookmark states using last-write-wins."""
-    await _get_or_create_profile(db, current_user)
+    await get_or_create_profile(db, current_user)
     now = utc_now()
 
     article_ids = list({str(item.article_id) for item in payload.updates})
+    # Restrict mutations to articles in the user's active subscriptions or existing state rows
+    # to prevent bookmarking/reading arbitrary articles from other users' private feeds.
     valid_ids = set(
-        (await db.execute(select(Article.id).where(Article.id.in_(article_ids)))).scalars().all()
+        (
+            await db.execute(
+                select(Article.id)
+                .outerjoin(
+                    UserSubscription,
+                    and_(
+                        UserSubscription.source_id == Article.source_id,
+                        UserSubscription.user_id == current_user.id,
+                        UserSubscription.deleted_at.is_(None),
+                    ),
+                )
+                .outerjoin(
+                    UserArticleState,
+                    and_(
+                        UserArticleState.article_id == Article.id,
+                        UserArticleState.user_id == current_user.id,
+                    ),
+                )
+                .where(
+                    Article.id.in_(article_ids),
+                    or_(
+                        UserSubscription.id.is_not(None),
+                        UserArticleState.article_id.is_not(None),
+                    ),
+                )
+            )
+        )
+        .scalars()
+        .all()
     )
 
     for attempt in range(2):
@@ -90,16 +120,17 @@ async def batch_upsert_article_states(
                         bool(item.is_bookmarked) if item.is_bookmarked is not None else False
                     ),
                     bookmarked_at=client_ts if item.is_bookmarked else None,
-                    updated_at=client_ts,
+                    client_updated_at=client_ts,
+                    updated_at=now,
                 )
                 db.add(state)
                 existing_states[art_id] = state
                 applied += 1
                 continue
 
-            existing_ts = _ensure_utc(state.updated_at, now)
-            if client_ts < existing_ts:
-                # Older offline mutation loses to newer server state
+            existing_client_ts = _ensure_utc(state.client_updated_at or state.updated_at, now)
+            if client_ts < existing_client_ts:
+                # Older offline mutation loses to newer client/server state
                 continue
 
             changed = False
@@ -112,8 +143,11 @@ async def batch_upsert_article_states(
                 state.bookmarked_at = client_ts if item.is_bookmarked else None
                 changed = True
 
-            if changed or client_ts > existing_ts:
-                state.updated_at = client_ts
+            if changed or client_ts > existing_client_ts:
+                state.client_updated_at = client_ts
+                # Always advance updated_at to server receive time so delayed offline
+                # uploads are never missed by other devices' incremental sync cursors.
+                state.updated_at = now
                 applied += 1
 
         try:

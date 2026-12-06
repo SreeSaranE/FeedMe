@@ -369,11 +369,14 @@ async def run_ai_summarization_batch(
     skipped = 0
     failed = 0
     total_tokens = 0
+    claimed_article_ids = [str(article.id) for article, _ in pending_rows]
     errors: list[str] = []
     aborted = False
+    current_idx = 0
 
     try:
         for idx, (article, source) in enumerate(pending_rows):
+            current_idx = idx
             if idx > 0 and pacing_seconds > 0:
                 await asyncio.sleep(pacing_seconds)
 
@@ -548,6 +551,40 @@ async def run_ai_summarization_batch(
             )
             if saved:
                 generated += 1
+    except asyncio.CancelledError:
+        logger.warning("AI summarization batch cancelled during shutdown")
+        try:
+            await asyncio.shield(db.rollback())
+            remaining_ids = claimed_article_ids[current_idx:]
+            if remaining_ids:
+                await asyncio.shield(
+                    db.execute(
+                        update(Article)
+                        .where(Article.id.in_(remaining_ids))
+                        .values(summary_status="pending", updated_at=utc_now())
+                        .execution_options(synchronize_session=False)
+                    )
+                )
+            cancel_status = "partial" if (generated > 0 or reused > 0) else "failed"
+            await asyncio.shield(
+                db.execute(
+                    update(ProcessingJob)
+                    .where(ProcessingJob.id == job_id)
+                    .values(
+                        status=cancel_status,
+                        summaries_generated=generated,
+                        summaries_failed=failed,
+                        total_tokens_used=total_tokens,
+                        error_summary="Cancelled during shutdown",
+                        finished_at=utc_now(),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+            )
+            await asyncio.shield(db.commit())
+        except Exception:
+            await db.rollback()
+        raise
     except Exception as exc:
         logger.exception("AI summarization batch crashed: %s", exc)
         await db.rollback()

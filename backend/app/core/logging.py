@@ -13,6 +13,10 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._-]+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(x-cron-secret['\":\s=]+)[A-Za-z0-9._-]+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(apikey['\":\s=]+)[A-Za-z0-9._-]+"), r"\1[REDACTED]"),
+    (
+        re.compile(r"(?i)((?:postgres(?:ql)?(?:\+\w+)?|redis|mysql)://[^:\s/]+:)([^@\s]+)(@)"),
+        r"\1[REDACTED]\3",
+    ),
 ]
 
 

@@ -3,12 +3,13 @@ import logging
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
+from uuid import UUID
 
 import httpx
 import jwt
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jwt import InvalidTokenError, PyJWKClient, PyJWKClientError
+from jwt import InvalidTokenError, PyJWKClient, PyJWKClientConnectionError, PyJWKClientError
 
 from app.core.config import get_settings
 from app.core.errors import AppError
@@ -32,7 +33,7 @@ class AuthenticatedUser:
 @lru_cache(maxsize=4)
 def _get_jwk_client(jwks_url: str) -> PyJWKClient:
     """Return a cached PyJWKClient (10-minute key cache matching Supabase edge TTL)."""
-    return PyJWKClient(jwks_url, cache_keys=True, lifespan=600)
+    return PyJWKClient(jwks_url, cache_keys=True, lifespan=600, timeout=5)
 
 
 def verify_supabase_jwt(token: str) -> AuthenticatedUser:
@@ -51,6 +52,13 @@ def verify_supabase_jwt(token: str) -> AuthenticatedUser:
             audience="authenticated",
             issuer=issuer,
         )
+    except PyJWKClientConnectionError as exc:
+        logger.warning("JWKS endpoint unreachable: %s", exc)
+        raise AppError(
+            status_code=503,
+            code="AUTH_PROVIDER_UNAVAILABLE",
+            message="Authentication service is temporarily unavailable.",
+        ) from exc
     except (InvalidTokenError, PyJWKClientError) as exc:
         logger.debug("JWT verification failed: %s", exc)
         raise AppError(
@@ -66,6 +74,14 @@ def verify_supabase_jwt(token: str) -> AuthenticatedUser:
             code="UNAUTHORIZED",
             message="Authentication token is missing subject claim.",
         )
+    try:
+        user_id = str(UUID(user_id.strip()))
+    except ValueError as exc:
+        raise AppError(
+            status_code=401,
+            code="UNAUTHORIZED",
+            message="Authentication token has invalid subject claim.",
+        ) from exc
 
     email = payload.get("email")
     if not isinstance(email, str) or not email.strip():

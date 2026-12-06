@@ -149,10 +149,20 @@ async def validate_and_discover_feed(
     )
 
 
+_DTD_OR_ENTITY_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
 def parse_opml_urls(opml_xml: str, *, max_urls: int = 50) -> list[tuple[str, str | None]]:
     """Extract `(xmlUrl, title)` pairs from an OPML 2.0 document."""
+    stripped = opml_xml.strip()
+    if _DTD_OR_ENTITY_RE.search(stripped):
+        raise AppError(
+            status_code=400,
+            code="INVALID_OPML",
+            message="OPML documents with DTD or ENTITY declarations are not allowed.",
+        )
     try:
-        root = ET.fromstring(opml_xml.strip())
+        root = ET.fromstring(stripped)
     except ET.ParseError as exc:
         raise AppError(
             status_code=400,

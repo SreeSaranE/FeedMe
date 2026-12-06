@@ -29,6 +29,8 @@ class SlidingWindowRateLimiter:
 
         if len(self._buckets) >= self.max_keys and key not in self._buckets:
             self._evict_stale(cutoff)
+            while len(self._buckets) >= self.max_keys:
+                self._buckets.pop(next(iter(self._buckets)), None)
 
         bucket = self._buckets.get(key)
         if bucket is None:

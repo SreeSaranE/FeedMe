@@ -84,6 +84,10 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Production environment requires an HTTPS 'SUPABASE_URL'"
                 )
+            if "*" in self.cors_origins_list:
+                raise ValueError(
+                    "Production environment must not allow wildcard '*' in 'FRONTEND_ORIGINS'"
+                )
         return self
 
     @property

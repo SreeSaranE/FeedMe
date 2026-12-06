@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -23,6 +23,24 @@ import { radius, spacing, type, useTheme } from '../../theme';
 
 const MAX_OPML_BYTES = 500_000;
 
+function utf8ByteLength(str: string): number {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
 export default function SettingsScreen() {
   const { colors } = useTheme();
   const router = useRouter();
@@ -31,8 +49,19 @@ export default function SettingsScreen() {
   const { syncNow } = useSync();
 
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const handleImportOpml = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     try {
       const picked = await DocumentPicker.getDocumentAsync({
         type: ['application/xml', 'text/xml', 'text/x-opml', '*/*'],
@@ -46,14 +75,14 @@ export default function SettingsScreen() {
         return;
       }
 
-      setBusy(true);
+      if (isMountedRef.current) setBusy(true);
       const file = new File(asset.uri);
       if (typeof file.size === 'number' && file.size > MAX_OPML_BYTES) {
         Alert.alert('File Too Large', 'OPML files must be 500 KB or smaller.');
         return;
       }
       const xml = await file.text();
-      if (xml.length > MAX_OPML_BYTES) {
+      if (utf8ByteLength(xml) > MAX_OPML_BYTES) {
         Alert.alert('File Too Large', 'OPML files must be 500 KB or smaller.');
         return;
       }
@@ -62,31 +91,44 @@ export default function SettingsScreen() {
       queryClient.invalidateQueries({ queryKey: ['local-subscriptions'] });
       refreshProfile().catch(() => undefined);
       syncNow().catch(() => undefined);
-      Alert.alert(
-        'OPML Import Complete',
-        `Added: ${result.added}\nSkipped: ${result.skipped}\nInvalid: ${result.invalid.length}`
-      );
+      if (isMountedRef.current) {
+        Alert.alert(
+          'OPML Import Complete',
+          `Added: ${result.added}\nSkipped: ${result.skipped}\nInvalid: ${result.invalid.length}`
+        );
+      }
     } catch (err) {
-      Alert.alert('Import Failed', err instanceof Error ? err.message : 'Unable to import OPML.');
+      if (isMountedRef.current) {
+        Alert.alert('Import Failed', err instanceof Error ? err.message : 'Unable to import OPML.');
+      }
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (isMountedRef.current) setBusy(false);
     }
   };
 
   const handleExportOpml = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       const xml = await apiClient.exportOpml();
       await Clipboard.setStringAsync(xml);
-      Alert.alert('OPML Exported', 'Your OPML 2.0 subscriptions XML has been copied to clipboard.');
+      if (isMountedRef.current) {
+        Alert.alert('OPML Exported', 'Your OPML 2.0 subscriptions XML has been copied to clipboard.');
+      }
     } catch (err) {
-      Alert.alert('Export Failed', err instanceof Error ? err.message : 'Unable to export OPML.');
+      if (isMountedRef.current) {
+        Alert.alert('Export Failed', err instanceof Error ? err.message : 'Unable to export OPML.');
+      }
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (isMountedRef.current) setBusy(false);
     }
   };
 
   const handleDeleteAccount = () => {
+    if (busyRef.current) return;
     Alert.alert(
       'Delete Account',
       'This permanently deletes your profile, subscriptions, and saved bookmarks. This cannot be undone.',
@@ -96,17 +138,22 @@ export default function SettingsScreen() {
           text: 'Delete',
           style: 'destructive',
           onPress: async () => {
-            setBusy(true);
+            if (busyRef.current) return;
+            busyRef.current = true;
+            if (isMountedRef.current) setBusy(true);
             try {
               await deleteAccount();
               queryClient.clear();
             } catch (err) {
-              Alert.alert(
-                'Deletion Failed',
-                err instanceof Error ? err.message : 'Unable to delete account right now.'
-              );
+              if (isMountedRef.current) {
+                Alert.alert(
+                  'Deletion Failed',
+                  err instanceof Error ? err.message : 'Unable to delete account right now.'
+                );
+              }
             } finally {
-              setBusy(false);
+              busyRef.current = false;
+              if (isMountedRef.current) setBusy(false);
             }
           },
         },
@@ -115,28 +162,38 @@ export default function SettingsScreen() {
   };
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: colors.grouped }]}>
+    <SafeAreaView style={[styles.safe, { backgroundColor: colors.background }]}>
       <View
         style={[
           styles.header,
           { borderBottomColor: colors.separator, backgroundColor: colors.background },
         ]}
       >
-        <Pressable onPress={() => router.back()} hitSlop={10} accessibilityLabel="Go back">
+        <Pressable
+          onPress={() => router.back()}
+          hitSlop={11}
+          accessibilityRole="button"
+          accessibilityLabel="Go back"
+        >
           <Ionicons name="arrow-back" size={22} color={colors.text} />
         </Pressable>
         <Text style={[type.headline, { color: colors.text }]}>Settings</Text>
         <View style={{ width: 22 }} />
       </View>
 
-      <ScrollView contentContainerStyle={styles.section}>
+      <ScrollView
+        style={[styles.safe, { backgroundColor: colors.grouped }]}
+        contentContainerStyle={styles.section}
+      >
         <Text style={[type.caption, { color: colors.textTertiary }]}>ACCOUNT</Text>
         <View style={[styles.card, { backgroundColor: colors.card }]}>
           <Text style={[type.label, { color: colors.text }]}>
             {profile?.display_name || user?.email || 'Signed in'}
           </Text>
           <Text style={[type.caption, { color: colors.textSecondary }]}>
-            {user?.email} · {profile?.subscription_count ?? 0} subscriptions
+            {[user?.email, `${profile?.subscription_count ?? 0} subscriptions`]
+              .filter(Boolean)
+              .join(' · ')}
           </Text>
         </View>
 
@@ -144,17 +201,47 @@ export default function SettingsScreen() {
           FEEDS & DATA
         </Text>
         <View style={[styles.card, { backgroundColor: colors.card, gap: spacing.sm }]}>
-          <Pressable style={styles.row} onPress={() => router.push('/feeds')}>
+          <Pressable
+            style={({ pressed }) => [
+              styles.row,
+              { opacity: busy ? 0.45 : pressed ? 0.65 : 1 },
+            ]}
+            onPress={() => router.push('/feeds')}
+            disabled={busy}
+            accessibilityRole="button"
+            accessibilityLabel="Manage Feeds & Subscriptions"
+            accessibilityState={{ disabled: busy }}
+          >
             <Text style={[type.body, { color: colors.text }]}>Manage Feeds & Subscriptions</Text>
             <Ionicons name="chevron-forward" size={18} color={colors.textTertiary} />
           </Pressable>
           <View style={[styles.divider, { backgroundColor: colors.separator }]} />
-          <Pressable style={styles.row} onPress={handleImportOpml} disabled={busy}>
+          <Pressable
+            style={({ pressed }) => [
+              styles.row,
+              { opacity: busy ? 0.45 : pressed ? 0.65 : 1 },
+            ]}
+            onPress={handleImportOpml}
+            disabled={busy}
+            accessibilityRole="button"
+            accessibilityLabel="Import OPML"
+            accessibilityState={{ disabled: busy }}
+          >
             <Text style={[type.body, { color: colors.text }]}>Import OPML</Text>
             <Ionicons name="cloud-upload-outline" size={18} color={colors.textTertiary} />
           </Pressable>
           <View style={[styles.divider, { backgroundColor: colors.separator }]} />
-          <Pressable style={styles.row} onPress={handleExportOpml} disabled={busy}>
+          <Pressable
+            style={({ pressed }) => [
+              styles.row,
+              { opacity: busy ? 0.45 : pressed ? 0.65 : 1 },
+            ]}
+            onPress={handleExportOpml}
+            disabled={busy}
+            accessibilityRole="button"
+            accessibilityLabel="Export OPML to Clipboard"
+            accessibilityState={{ disabled: busy }}
+          >
             <Text style={[type.body, { color: colors.text }]}>Export OPML to Clipboard</Text>
             <Ionicons name="copy-outline" size={18} color={colors.textTertiary} />
           </Pressable>
@@ -164,20 +251,31 @@ export default function SettingsScreen() {
 
         <Pressable
           onPress={async () => {
+            if (busyRef.current) return;
+            busyRef.current = true;
             setBusy(true);
             try {
               await signOut();
             } catch (err) {
-              Alert.alert(
-                'Sign Out Failed',
-                err instanceof Error ? err.message : 'Unable to sign out right now.'
-              );
+              if (isMountedRef.current) {
+                Alert.alert(
+                  'Sign Out Failed',
+                  err instanceof Error ? err.message : 'Unable to sign out right now.'
+                );
+              }
             } finally {
-              setBusy(false);
+              busyRef.current = false;
+              if (isMountedRef.current) setBusy(false);
             }
           }}
           disabled={busy}
-          style={[styles.actionButton, { backgroundColor: colors.card }]}
+          accessibilityRole="button"
+          accessibilityLabel="Sign Out"
+          accessibilityState={{ disabled: busy }}
+          style={({ pressed }) => [
+            styles.actionButton,
+            { backgroundColor: colors.card, opacity: busy ? 0.45 : pressed ? 0.7 : 1 },
+          ]}
         >
           <Text style={[type.label, { color: colors.text }]}>Sign Out</Text>
         </Pressable>
@@ -185,7 +283,13 @@ export default function SettingsScreen() {
         <Pressable
           onPress={handleDeleteAccount}
           disabled={busy}
-          style={[styles.actionButton, { backgroundColor: colors.card }]}
+          accessibilityRole="button"
+          accessibilityLabel="Delete Account"
+          accessibilityState={{ disabled: busy }}
+          style={({ pressed }) => [
+            styles.actionButton,
+            { backgroundColor: colors.card, opacity: busy ? 0.45 : pressed ? 0.7 : 1 },
+          ]}
         >
           <Text style={[type.label, { color: colors.danger }]}>Delete Account</Text>
         </Pressable>
@@ -217,10 +321,11 @@ const styles = StyleSheet.create({
     gap: spacing.xs,
   },
   row: {
+    minHeight: 44,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingVertical: spacing.xs,
+    paddingVertical: spacing.sm,
   },
   divider: {
     height: StyleSheet.hairlineWidth,

@@ -2,28 +2,24 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
+  BackHandler,
   Keyboard,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
-  ScrollView,
+  SectionList,
   StyleSheet,
-  Switch,
   Text,
-  TextInput,
   ToastAndroid,
   View,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
-import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { useAuth } from '../../auth/AuthContext';
-import { CategoryPicker } from '../../components/CategoryPicker';
 import { EmptyState } from '../../components/EmptyState';
 import {
   createCustomCategory,
@@ -33,24 +29,27 @@ import {
   renameCustomCategory,
   setSubscriptionCategory,
 } from '../../db/database';
+import {
+  AddFeedCard,
+  AddFeedPayload,
+  DEFAULT_CATEGORY,
+} from '../../features/feeds/AddFeedCard';
+import { CategoriesTab } from '../../features/feeds/CategoriesTab';
+import { EditFeedModal, EditFeedPayload } from '../../features/feeds/EditFeedModal';
+import { FeedRow } from '../../features/feeds/FeedRow';
+import { createFeedToggleQueue, FeedToggleQueue } from '../../features/feeds/toggleQueue';
+import { MAX_TOPICS } from '../../features/onboarding/topicsCatalog';
 import { apiClient } from '../../sync/apiClient';
 import { useSync } from '../../sync/SyncProvider';
-import { createFeedToggleQueue, type FeedToggleQueue } from '../../features/feeds/toggleQueue';
-import { radius, spacing, type, useTheme } from '../../theme';
-import type { CustomCategory, SubscriptionItem, TopicItem } from '../../types';
-import { getFeedLogoUrl } from '../../utils/feedLogo';
+import { fonts, radius, spacing, type, useTheme } from '../../theme';
+import { CustomCategory, SubscriptionItem } from '../../types';
 import { areFeedUrlsEqual, normalizeFeedUrl } from '../../utils/url';
-
-const DEFAULT_CATEGORY = 'Default';
-const MAX_TOPICS = 10;
 
 type TabKey = 'feeds' | 'categories';
 
-function safeIconName(name: string): keyof typeof Ionicons.glyphMap {
-  if (name in Ionicons.glyphMap) {
-    return name as keyof typeof Ionicons.glyphMap;
-  }
-  return 'pricetag-outline';
+interface FeedSection {
+  title: string;
+  data: SubscriptionItem[];
 }
 
 export default function ManageFeedsScreen() {
@@ -62,9 +61,16 @@ export default function ManageFeedsScreen() {
 
   const [activeTab, setActiveTab] = useState<TabKey>('feeds');
   const [optimisticEnabled, setOptimisticEnabled] = useState<Record<string, boolean>>({});
+  const [showAdd, setShowAdd] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [editingSub, setEditingSub] = useState<SubscriptionItem | null>(null);
+  const [selectedTopicsDraft, setSelectedTopicsDraft] = useState<string[] | null>(null);
+  const [topicLimitHit, setTopicLimitHit] = useState(false);
+
   const isMountedRef = useRef(true);
   const syncNowRef = useRef(syncNow);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toggleQueueRef = useRef<FeedToggleQueue | null>(null);
 
   useEffect(() => {
     syncNowRef.current = syncNow;
@@ -80,29 +86,6 @@ export default function ManageFeedsScreen() {
       }
     };
   }, []);
-
-  // Add Feed form state
-  const [showAdd, setShowAdd] = useState(false);
-  const [feedName, setFeedName] = useState('');
-  const [feedUrl, setFeedUrl] = useState('');
-  const [feedCategory, setFeedCategory] = useState(DEFAULT_CATEGORY);
-  const [isCreatingAddCat, setIsCreatingAddCat] = useState(false);
-  const [newAddCatName, setNewAddCatName] = useState('');
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-
-  // Edit Feed modal state
-  const [editingSub, setEditingSub] = useState<SubscriptionItem | null>(null);
-  const [editFeedName, setEditFeedName] = useState('');
-  const [editFeedCategory, setEditFeedCategory] = useState(DEFAULT_CATEGORY);
-  const [isCreatingEditCat, setIsCreatingEditCat] = useState(false);
-  const [newEditCatName, setNewEditCatName] = useState('');
-
-  // Categories tab state
-  const [newCategoryInput, setNewCategoryInput] = useState('');
-  const [editingCatId, setEditingCatId] = useState<string | null>(null);
-  const [editingCatName, setEditingCatName] = useState('');
-  const [selectedTopicsDraft, setSelectedTopicsDraft] = useState<string[] | null>(null);
-  const [topicLimitHit, setTopicLimitHit] = useState(false);
 
   const { data: subscriptions = [], isLoading: subsLoading } = useQuery({
     queryKey: ['subscriptions'],
@@ -133,22 +116,20 @@ export default function ManageFeedsScreen() {
     return map;
   }, [topics]);
 
-  const curatedTopicLabels = useMemo(
-    () => topics.map((t) => t.label),
-    [topics]
+  const curatedTopicLabels = useMemo(() => topics.map((t) => t.label), [topics]);
+
+  const getEffectiveCategory = useCallback(
+    (sub: SubscriptionItem): string => {
+      const override = categoryOverrides[sub.subscription_id]?.trim();
+      if (override) return override;
+      if (sub.source.default_topic_id) {
+        return topicLabelById.get(sub.source.default_topic_id) ?? sub.source.default_topic_id;
+      }
+      return DEFAULT_CATEGORY;
+    },
+    [categoryOverrides, topicLabelById]
   );
 
-  // Resolve effective category label for a subscription
-  const getEffectiveCategory = (sub: SubscriptionItem): string => {
-    const override = categoryOverrides[sub.subscription_id]?.trim();
-    if (override) return override;
-    if (sub.source.default_topic_id) {
-      return topicLabelById.get(sub.source.default_topic_id) ?? sub.source.default_topic_id;
-    }
-    return DEFAULT_CATEGORY;
-  };
-
-  // Available categories for dropdowns: Default + curated topics + custom categories + any override
   const availableCategories = useMemo(() => {
     const seen = new Set<string>();
     const list: string[] = [];
@@ -185,8 +166,7 @@ export default function ManageFeedsScreen() {
     [subscriptions, optimisticEnabled]
   );
 
-  // Group subscriptions by their effective category
-  const groupedFeeds = useMemo(() => {
+  const feedSections = useMemo<FeedSection[]>(() => {
     const map = new Map<string, SubscriptionItem[]>();
     for (const sub of effectiveSubscriptions) {
       const cat = getEffectiveCategory(sub);
@@ -199,32 +179,40 @@ export default function ManageFeedsScreen() {
       if (b === DEFAULT_CATEGORY) return 1;
       return a.localeCompare(b);
     });
-    return keys.map((category) => ({
-      category,
-      feeds: (map.get(category) ?? []).sort((a, b) =>
+    return keys.map((title) => ({
+      title,
+      data: (map.get(title) ?? []).sort((a, b) =>
         (a.custom_name || a.source.title).localeCompare(b.custom_name || b.source.title)
       ),
     }));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveSubscriptions, categoryOverrides, topicLabelById]);
+  }, [effectiveSubscriptions, getEffectiveCategory]);
 
-  const invalidateAllFeedData = () => {
+  // Narrow invalidation for local-only category changes (avoids refetching remote subscriptions)
+  const invalidateLocalCategories = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ['subscription-categories'] });
+    queryClient.invalidateQueries({ queryKey: ['custom-categories'] });
+    queryClient.invalidateQueries({ queryKey: ['local-articles'] });
+  }, [queryClient]);
+
+  const invalidateSubscriptionsAndLocal = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: ['subscriptions'] });
     queryClient.invalidateQueries({ queryKey: ['local-subscriptions'] });
     queryClient.invalidateQueries({ queryKey: ['local-articles'] });
     queryClient.invalidateQueries({ queryKey: ['local-unread-counts'] });
     queryClient.invalidateQueries({ queryKey: ['subscription-categories'] });
     queryClient.invalidateQueries({ queryKey: ['custom-categories'] });
-  };
+  }, [queryClient]);
 
-  // Resolve and persist category name if user created a new custom category inline
   const resolveAndEnsureCategory = async (
     selectedCat: string,
     creatingNew: boolean,
     newCatInput: string
   ): Promise<string> => {
+    if (creatingNew && !newCatInput.trim()) {
+      throw new Error('Enter a name for the new category.');
+    }
     const raw = creatingNew
-      ? newCatInput.trim() || DEFAULT_CATEGORY
+      ? newCatInput.trim()
       : selectedCat.trim() || DEFAULT_CATEGORY;
 
     const existingMatch = availableCategories.find(
@@ -241,21 +229,20 @@ export default function ManageFeedsScreen() {
     return resolved;
   };
 
-  const resetAddForm = () => {
-    Keyboard.dismiss();
-    setFeedName('');
-    setFeedUrl('');
-    setFeedCategory(DEFAULT_CATEGORY);
-    setIsCreatingAddCat(false);
-    setNewAddCatName('');
-  };
-
   // Mutations: Feeds
   const addFeedMutation = useMutation({
-    mutationFn: async () => {
-      const normalized = normalizeFeedUrl(feedUrl);
+    mutationFn: async ({
+      payload,
+    }: {
+      payload: AddFeedPayload;
+      onSuccessReset: () => void;
+    }) => {
+      const normalized = normalizeFeedUrl(payload.url);
       if (!normalized) {
         throw new Error('Please enter an RSS feed URL.');
+      }
+      if (payload.isCreatingCategory && !payload.newCategoryName.trim()) {
+        throw new Error('Enter a name for the new category.');
       }
       const duplicate = subscriptions.find((s) =>
         areFeedUrlsEqual(s.source.canonical_url, normalized)
@@ -268,12 +255,12 @@ export default function ManageFeedsScreen() {
 
       const created = await apiClient.addCustomFeed(
         normalized,
-        feedName.trim() || undefined
+        payload.name.trim() || undefined
       );
       const resolvedCat = await resolveAndEnsureCategory(
-        feedCategory,
-        isCreatingAddCat,
-        newAddCatName
+        payload.category,
+        payload.isCreatingCategory,
+        payload.newCategoryName
       );
       await setSubscriptionCategory(
         created.subscription_id,
@@ -281,10 +268,10 @@ export default function ManageFeedsScreen() {
       );
       return created;
     },
-    onSuccess: () => {
-      resetAddForm();
+    onSuccess: (_data, variables) => {
+      variables.onSuccessReset();
       setShowAdd(false);
-      invalidateAllFeedData();
+      invalidateSubscriptionsAndLocal();
       refreshProfile().catch(() => undefined);
       syncNow().catch(() => undefined);
     },
@@ -297,41 +284,52 @@ export default function ManageFeedsScreen() {
   });
 
   const editFeedMutation = useMutation({
-    mutationFn: async () => {
-      if (!editingSub) return;
-      const trimmedName = editFeedName.trim();
-      const currentName = editingSub.custom_name || editingSub.source.title;
-      if (trimmedName && trimmedName !== currentName) {
-        await apiClient.updateSubscription(editingSub.subscription_id, {
+    mutationFn: async (payload: EditFeedPayload) => {
+      if (payload.isCreatingCategory && !payload.newCategoryName.trim()) {
+        throw new Error('Enter a name for the new category.');
+      }
+      const trimmedName = payload.name.trim();
+      const currentName = payload.sub.custom_name || payload.sub.source.title;
+      let renamedRemote = false;
+      if (!trimmedName && payload.sub.custom_name) {
+        await apiClient.updateSubscription(payload.sub.subscription_id, {
+          custom_name: null,
+        });
+        renamedRemote = true;
+      } else if (trimmedName && trimmedName !== currentName) {
+        await apiClient.updateSubscription(payload.sub.subscription_id, {
           custom_name: trimmedName,
         });
+        renamedRemote = true;
       }
 
       const resolvedCat = await resolveAndEnsureCategory(
-        editFeedCategory,
-        isCreatingEditCat,
-        newEditCatName
+        payload.category,
+        payload.isCreatingCategory,
+        payload.newCategoryName
       );
-      const defaultTopicLabel = editingSub.source.default_topic_id
-        ? topicLabelById.get(editingSub.source.default_topic_id)
+      const defaultTopicLabel = payload.sub.source.default_topic_id
+        ? topicLabelById.get(payload.sub.source.default_topic_id)
         : null;
 
-      // Clear override if matching the feed's built-in default topic or Default with no topic
       if (
         (defaultTopicLabel && resolvedCat.toLowerCase() === defaultTopicLabel.toLowerCase()) ||
         (!defaultTopicLabel && resolvedCat === DEFAULT_CATEGORY)
       ) {
-        await setSubscriptionCategory(editingSub.subscription_id, null);
+        await setSubscriptionCategory(payload.sub.subscription_id, null);
       } else {
-        await setSubscriptionCategory(editingSub.subscription_id, resolvedCat);
+        await setSubscriptionCategory(payload.sub.subscription_id, resolvedCat);
       }
+      return { renamedRemote };
     },
-    onSuccess: () => {
+    onSuccess: ({ renamedRemote }) => {
       setEditingSub(null);
-      setIsCreatingEditCat(false);
-      setNewEditCatName('');
-      invalidateAllFeedData();
-      syncNow().catch(() => undefined);
+      if (renamedRemote) {
+        invalidateSubscriptionsAndLocal();
+        syncNow().catch(() => undefined);
+      } else {
+        invalidateLocalCategories();
+      }
     },
     onError: (err) => {
       Alert.alert(
@@ -340,8 +338,6 @@ export default function ManageFeedsScreen() {
       );
     },
   });
-
-  const toggleQueueRef = useRef<FeedToggleQueue | null>(null);
 
   const handleToggleFeed = useCallback(
     (sub: SubscriptionItem, enabled: boolean) => {
@@ -379,10 +375,12 @@ export default function ManageFeedsScreen() {
                   : item
               )
             );
-            Alert.alert(
-              'Update Failed',
-              err instanceof Error ? err.message : 'Unable to update feed status.'
-            );
+            if (isMountedRef.current) {
+              Alert.alert(
+                'Update Failed',
+                err instanceof Error ? err.message : 'Unable to update feed status.'
+              );
+            }
           },
         });
       }
@@ -397,13 +395,21 @@ export default function ManageFeedsScreen() {
     [queryClient, subscriptions]
   );
 
+  useEffect(() => {
+    return () => {
+      toggleQueueRef.current?.dispose();
+      toggleQueueRef.current = null;
+    };
+  }, []);
+
   const deleteFeedMutation = useMutation({
     mutationFn: async (id: string) => {
+      toggleQueueRef.current?.cancel(id);
       await apiClient.deleteSubscription(id);
       await setSubscriptionCategory(id, null);
     },
     onSuccess: () => {
-      invalidateAllFeedData();
+      invalidateSubscriptionsAndLocal();
       refreshProfile().catch(() => undefined);
       syncNow().catch(() => undefined);
     },
@@ -417,7 +423,12 @@ export default function ManageFeedsScreen() {
 
   // Mutations: Categories
   const createCategoryMutation = useMutation({
-    mutationFn: async (rawName: string) => {
+    mutationFn: async ({
+      rawName,
+    }: {
+      rawName: string;
+      onSuccessReset: () => void;
+    }) => {
       const trimmed = rawName.trim();
       if (!trimmed) throw new Error('Enter a category name.');
       if (trimmed.toLowerCase() === DEFAULT_CATEGORY.toLowerCase()) {
@@ -437,10 +448,10 @@ export default function ManageFeedsScreen() {
       }
       return createCustomCategory(trimmed);
     },
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       Keyboard.dismiss();
-      setNewCategoryInput('');
-      invalidateAllFeedData();
+      variables.onSuccessReset();
+      invalidateLocalCategories();
     },
     onError: (err) => {
       Alert.alert('Category Error', err instanceof Error ? err.message : 'Unable to create category.');
@@ -448,7 +459,14 @@ export default function ManageFeedsScreen() {
   });
 
   const renameCategoryMutation = useMutation({
-    mutationFn: async ({ id, name }: { id: string; name: string }) => {
+    mutationFn: async ({
+      id,
+      name,
+    }: {
+      id: string;
+      name: string;
+      onSuccessReset: () => void;
+    }) => {
       const trimmed = name.trim();
       if (!trimmed) throw new Error('Category name cannot be empty.');
       if (trimmed.toLowerCase() === DEFAULT_CATEGORY.toLowerCase()) {
@@ -462,11 +480,10 @@ export default function ManageFeedsScreen() {
       }
       return renameCustomCategory(id, trimmed);
     },
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       Keyboard.dismiss();
-      setEditingCatId(null);
-      setEditingCatName('');
-      invalidateAllFeedData();
+      variables.onSuccessReset();
+      invalidateLocalCategories();
     },
     onError: (err) => {
       Alert.alert('Rename Failed', err instanceof Error ? err.message : 'Unable to rename category.');
@@ -476,7 +493,7 @@ export default function ManageFeedsScreen() {
   const deleteCategoryMutation = useMutation({
     mutationFn: (id: string) => deleteCustomCategory(id),
     onSuccess: () => {
-      invalidateAllFeedData();
+      invalidateLocalCategories();
     },
     onError: (err) => {
       Alert.alert(
@@ -486,7 +503,7 @@ export default function ManageFeedsScreen() {
     },
   });
 
-  // Mutations: Curated Topics
+  // Curated Topics
   const currentSelectedTopics = selectedTopicsDraft ?? profile?.selected_topics ?? [];
   const topicsDirty =
     selectedTopicsDraft !== null &&
@@ -504,7 +521,7 @@ export default function ManageFeedsScreen() {
     onSuccess: () => {
       setSelectedTopicsDraft(null);
       setTopicLimitHit(false);
-      invalidateAllFeedData();
+      invalidateSubscriptionsAndLocal();
       syncNow().catch(() => undefined);
     },
     onError: (err) => {
@@ -512,24 +529,67 @@ export default function ManageFeedsScreen() {
     },
   });
 
-  const handleToggleTopic = (topicId: string) => {
-    const base = selectedTopicsDraft ?? profile?.selected_topics ?? [];
-    if (base.includes(topicId)) {
-      if (base.length <= 1) {
-        Alert.alert('Minimum 1 Topic', 'Keep at least one topic selected.');
-        return;
+  const handleToggleTopic = useCallback(
+    (topicId: string) => {
+      const base = selectedTopicsDraft ?? profile?.selected_topics ?? [];
+      if (base.includes(topicId)) {
+        if (base.length <= 1) {
+          Alert.alert('Minimum 1 Topic', 'Keep at least one topic selected.');
+          return;
+        }
+        setTopicLimitHit(false);
+        setSelectedTopicsDraft(base.filter((id) => id !== topicId));
+      } else if (base.length >= MAX_TOPICS) {
+        setTopicLimitHit(true);
+      } else {
+        setTopicLimitHit(false);
+        setSelectedTopicsDraft([...base, topicId]);
       }
-      setTopicLimitHit(false);
-      setSelectedTopicsDraft(base.filter((id) => id !== topicId));
-    } else if (base.length >= MAX_TOPICS) {
-      setTopicLimitHit(true);
-    } else {
-      setTopicLimitHit(false);
-      setSelectedTopicsDraft([...base, topicId]);
-    }
-  };
+    },
+    [selectedTopicsDraft, profile?.selected_topics]
+  );
 
-  const copyFeedUrl = async (id: string, url: string) => {
+  // Warn before discarding unsaved Curated Topics draft on Back
+  const handleBack = useCallback(() => {
+    if (!topicsDirty) {
+      router.back();
+      return;
+    }
+    Alert.alert(
+      'Unsaved Topics',
+      'You have unsaved curated topic changes. Discard them and leave?',
+      [
+        { text: 'Keep Editing', style: 'cancel' },
+        {
+          text: 'Discard',
+          style: 'destructive',
+          onPress: () => {
+            setSelectedTopicsDraft(null);
+            router.back();
+          },
+        },
+      ]
+    );
+  }, [topicsDirty, router]);
+
+  useEffect(() => {
+    if (!showAdd && !topicsDirty) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (showAdd) {
+        Keyboard.dismiss();
+        setShowAdd(false);
+        return true;
+      }
+      if (topicsDirty) {
+        handleBack();
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [showAdd, topicsDirty, handleBack]);
+
+  const copyFeedUrl = useCallback(async (id: string, url: string) => {
     await Clipboard.setStringAsync(url);
     setCopiedId(id);
     if (copyTimerRef.current !== null) {
@@ -544,70 +604,99 @@ export default function ManageFeedsScreen() {
     if (Platform.OS === 'android') {
       ToastAndroid.show('Feed URL copied', ToastAndroid.SHORT);
     }
-  };
+  }, []);
 
-  const openEditFeed = (sub: SubscriptionItem) => {
+  const openEditFeed = useCallback((sub: SubscriptionItem) => {
     setEditingSub(sub);
-    setEditFeedName(sub.custom_name || sub.source.title);
-    setEditFeedCategory(getEffectiveCategory(sub));
-    setIsCreatingEditCat(false);
-    setNewEditCatName('');
-  };
+  }, []);
 
-  const confirmDeleteFeed = (sub: SubscriptionItem) => {
-    const title = sub.custom_name || sub.source.title;
-    Alert.alert('Remove Feed', `Unsubscribe from "${title}"?`, [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Remove',
-        style: 'destructive',
-        onPress: () => deleteFeedMutation.mutate(sub.subscription_id),
-      },
-    ]);
-  };
+  const confirmDeleteFeed = useCallback(
+    (sub: SubscriptionItem) => {
+      const title = sub.custom_name || sub.source.title;
+      Alert.alert('Remove Feed', `Unsubscribe from "${title}"?`, [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Remove',
+          style: 'destructive',
+          onPress: () => deleteFeedMutation.mutate(sub.subscription_id),
+        },
+      ]);
+    },
+    [deleteFeedMutation]
+  );
 
-  const confirmDeleteCategory = (cat: CustomCategory, feedCount: number) => {
-    const detail =
-      feedCount > 0
-        ? `Delete "${cat.name}"? ${feedCount} assigned feed${feedCount === 1 ? '' : 's'} will return to Default.`
-        : `Delete "${cat.name}"?`;
-    Alert.alert('Delete Category', detail, [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Delete',
-        style: 'destructive',
-        onPress: () => deleteCategoryMutation.mutate(cat.id),
-      },
-    ]);
-  };
+  const confirmDeleteCategory = useCallback(
+    (cat: CustomCategory, feedCount: number) => {
+      const detail =
+        feedCount > 0
+          ? `Delete "${cat.name}"? ${feedCount} assigned feed${feedCount === 1 ? '' : 's'} will return to Default.`
+          : `Delete "${cat.name}"?`;
+      Alert.alert('Delete Category', detail, [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => deleteCategoryMutation.mutate(cat.id),
+        },
+      ]);
+    },
+    [deleteCategoryMutation]
+  );
 
   const enabledCount = effectiveSubscriptions.filter((s) => s.is_enabled).length;
 
-  const inputStyle = [
-    type.body,
-    styles.input,
-    { backgroundColor: colors.grouped, color: colors.text },
-  ];
-
-  const cardStyle = [
-    styles.card,
-    { backgroundColor: colors.card, borderColor: colors.separator },
-    scheme === 'light' && styles.cardShadow,
-  ];
+  const renderFeedItem = useCallback(
+    ({ item, index, section }: { item: SubscriptionItem; index: number; section: FeedSection }) => {
+      const isFirst = index === 0;
+      const isLast = index === section.data.length - 1;
+      return (
+        <View
+          style={[
+            styles.cardItem,
+            {
+              backgroundColor: colors.card,
+              borderColor: colors.separator,
+            },
+            isFirst && styles.cardItemFirst,
+            isLast && styles.cardItemLast,
+            scheme === 'light' && isLast && styles.cardShadow,
+          ]}
+        >
+          {index > 0 ? (
+            <View style={[styles.separator, { backgroundColor: colors.separator }]} />
+          ) : null}
+          <FeedRow
+            sub={item}
+            copied={copiedId === item.subscription_id}
+            onEdit={openEditFeed}
+            onCopyUrl={copyFeedUrl}
+            onToggle={handleToggleFeed}
+            onDelete={confirmDeleteFeed}
+          />
+        </View>
+      );
+    },
+    [colors.card, colors.separator, scheme, copiedId, openEditFeed, copyFeedUrl, handleToggleFeed, confirmDeleteFeed]
+  );
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: colors.grouped }]}>
+    <SafeAreaView style={[styles.safe, { backgroundColor: colors.background }]}>
       <View
         style={[
           styles.header,
           { borderBottomColor: colors.separator, backgroundColor: colors.background },
         ]}
       >
-        <Pressable onPress={() => router.back()} hitSlop={10} accessibilityLabel="Go back">
+        <Pressable
+          onPress={handleBack}
+          style={styles.headerBackBtn}
+          accessibilityRole="button"
+          accessibilityLabel="Go back"
+        >
           <Ionicons name="arrow-back" size={22} color={colors.text} />
         </Pressable>
         <Text style={[type.headline, { color: colors.text }]}>Manage Feeds</Text>
-        <View style={{ width: 22 }} />
+        <View style={styles.headerSpacer} />
       </View>
 
       {/* Segmented control: Feeds | Categories */}
@@ -617,17 +706,18 @@ export default function ManageFeedsScreen() {
           { backgroundColor: colors.background, borderBottomColor: colors.separator },
         ]}
       >
-        <View style={[styles.segmentBar, { backgroundColor: colors.surface }]}>
+        <View style={[styles.segmentBar, { backgroundColor: colors.surface }]} accessibilityRole="tablist">
           {(['feeds', 'categories'] as TabKey[]).map((tab) => {
             const active = activeTab === tab;
+            const tabLabel = tab === 'feeds' ? 'Feeds' : 'Categories';
             return (
               <Pressable
                 key={tab}
                 onPress={() => setActiveTab(tab)}
-                style={[
-                  styles.segmentButton,
-                  active && { backgroundColor: colors.card },
-                ]}
+                accessibilityRole="tab"
+                accessibilityLabel={tabLabel}
+                accessibilityState={{ selected: active }}
+                style={[styles.segmentButton, active && { backgroundColor: colors.card }]}
               >
                 <Text
                   style={[
@@ -635,7 +725,7 @@ export default function ManageFeedsScreen() {
                     { color: active ? colors.text : colors.textSecondary },
                   ]}
                 >
-                  {tab === 'feeds' ? 'Feeds' : 'Categories'}
+                  {tabLabel}
                 </Text>
               </Pressable>
             );
@@ -644,528 +734,108 @@ export default function ManageFeedsScreen() {
       </View>
 
       <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        style={styles.safe}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        style={[styles.safe, { backgroundColor: colors.grouped }]}
       >
         {activeTab === 'feeds' ? (
-          <ScrollView
+          <SectionList
+            sections={subsLoading ? [] : feedSections}
+            keyExtractor={(item) => item.subscription_id}
+            renderItem={renderFeedItem}
+            renderSectionHeader={({ section }) => (
+              <Text
+                style={[type.caption, styles.categoryLabel, { color: colors.textSecondary }]}
+              >
+                {section.title.toUpperCase()}
+              </Text>
+            )}
+            renderSectionFooter={() => <View style={styles.sectionSpacer} />}
+            stickySectionHeadersEnabled={false}
             contentContainerStyle={styles.page}
             keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
             showsVerticalScrollIndicator={false}
-          >
-            <View style={styles.sectionHeaderRow}>
-              <Text style={[type.caption, styles.sectionLabel, { color: colors.textSecondary }]}>
-                {`FEEDS (${enabledCount}/${subscriptions.length})`}
-              </Text>
-              <Pressable
-                onPress={() => {
-                  if (showAdd) {
-                    resetAddForm();
-                    setShowAdd(false);
-                  } else {
-                    setShowAdd(true);
-                  }
-                }}
-                hitSlop={8}
-                accessibilityRole="button"
-              >
-                <Text style={[type.label, { color: colors.accent }]}>
-                  {showAdd ? 'Cancel' : 'Add'}
-                </Text>
-              </Pressable>
-            </View>
-
-            {showAdd ? (
-              <View style={[...cardStyle, styles.addCard]}>
-                <View style={styles.addForm}>
-                  <TextInput
-                    style={inputStyle}
-                    placeholder="Name (optional)"
-                    placeholderTextColor={colors.textTertiary}
-                    value={feedName}
-                    onChangeText={setFeedName}
-                  />
-                  <TextInput
-                    style={inputStyle}
-                    placeholder="https://example.com/feed.xml"
-                    placeholderTextColor={colors.textTertiary}
-                    value={feedUrl}
-                    onChangeText={setFeedUrl}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    keyboardType="url"
-                  />
-
-                  <CategoryPicker
-                    categories={availableCategories}
-                    value={feedCategory}
-                    isCreatingNew={isCreatingAddCat}
-                    newCategoryName={newAddCatName}
-                    onSelectCategory={(cat) => {
-                      setFeedCategory(cat);
-                      setIsCreatingAddCat(false);
-                      setNewAddCatName('');
-                    }}
-                    onStartCreateNew={() => setIsCreatingAddCat(true)}
-                    onChangeNewCategoryName={setNewAddCatName}
-                  />
-
+            ListHeaderComponent={
+              <>
+                <View style={styles.sectionHeaderRow}>
+                  <Text style={[type.caption, styles.sectionLabel, { color: colors.textSecondary }]}>
+                    {`FEEDS (${enabledCount}/${subscriptions.length})`}
+                  </Text>
                   <Pressable
-                    onPress={() => addFeedMutation.mutate()}
-                    disabled={addFeedMutation.isPending || !feedUrl.trim()}
-                    style={({ pressed }) => [
-                      styles.primaryButton,
-                      {
-                        backgroundColor: colors.accent,
-                        opacity:
-                          addFeedMutation.isPending || !feedUrl.trim() || pressed ? 0.6 : 1,
-                      },
-                    ]}
+                    onPress={() => {
+                      if (showAdd) {
+                        Keyboard.dismiss();
+                        setShowAdd(false);
+                      } else {
+                        setShowAdd(true);
+                      }
+                    }}
+                    hitSlop={8}
+                    accessibilityRole="button"
+                    accessibilityLabel={showAdd ? 'Cancel adding feed' : 'Add feed'}
                   >
-                    {addFeedMutation.isPending ? (
-                      <View style={styles.validatingRow}>
-                        <ActivityIndicator size="small" color={colors.onAccent} />
-                        <Text style={[type.label, { color: colors.onAccent }]}>
-                          Checking feed…
-                        </Text>
-                      </View>
-                    ) : (
-                      <Text style={[type.label, { color: colors.onAccent }]}>Add Feed</Text>
-                    )}
+                    <Text style={[type.label, { color: colors.accent }]}>
+                      {showAdd ? 'Cancel' : 'Add'}
+                    </Text>
                   </Pressable>
                 </View>
-              </View>
-            ) : null}
 
-            {subsLoading ? (
-              <View style={styles.center}>
-                <ActivityIndicator color={colors.accent} />
-              </View>
-            ) : groupedFeeds.length === 0 ? (
-              <EmptyState
-                icon="logo-rss"
-                title="No Subscriptions"
-                message="Tap Add above to subscribe to an RSS feed or pick topics in Categories."
-              />
-            ) : (
-              groupedFeeds.map((group) => (
-                <View key={group.category} style={styles.categoryGroup}>
-                  <Text
-                    style={[type.caption, styles.categoryLabel, { color: colors.textSecondary }]}
-                  >
-                    {group.category.toUpperCase()}
-                  </Text>
-                  <View style={cardStyle}>
-                    {group.feeds.map((sub, idx) => {
-                      const title = sub.custom_name || sub.source.title;
-                      const logoUrl = getFeedLogoUrl({
-                        iconUrl: sub.source.icon_url,
-                        url: sub.source.site_url || sub.source.canonical_url,
-                      });
-                      return (
-                        <React.Fragment key={sub.subscription_id}>
-                          {idx > 0 ? (
-                            <View
-                              style={[styles.separator, { backgroundColor: colors.separator }]}
-                            />
-                          ) : null}
-                          <View style={styles.feedRow}>
-                            {logoUrl ? (
-                              <Image
-                                source={{ uri: logoUrl }}
-                                style={styles.feedLogo}
-                                contentFit="contain"
-                                transition={100}
-                              />
-                            ) : null}
-                            <Pressable
-                              style={({ pressed }) => [
-                                styles.feedInfo,
-                                pressed && { opacity: 0.7 },
-                              ]}
-                              onPress={() => openEditFeed(sub)}
-                              onLongPress={() =>
-                                copyFeedUrl(sub.subscription_id, sub.source.canonical_url)
-                              }
-                              delayLongPress={350}
-                              accessibilityRole="button"
-                              accessibilityLabel={`Edit ${title}`}
-                              accessibilityHint="Tap to edit, long press to copy feed URL"
-                            >
-                              <Text
-                                style={[
-                                  type.body,
-                                  { color: sub.is_enabled ? colors.text : colors.textSecondary },
-                                ]}
-                                numberOfLines={1}
-                              >
-                                {title}
-                              </Text>
-                              {copiedId === sub.subscription_id ? (
-                                <Text
-                                  style={[type.caption, { color: colors.accent }]}
-                                  numberOfLines={1}
-                                >
-                                  Copied to clipboard
-                                </Text>
-                              ) : (
-                                <Text
-                                  style={[type.caption, { color: colors.textTertiary }]}
-                                  numberOfLines={1}
-                                >
-                                  {sub.source.canonical_url}
-                                </Text>
-                              )}
-                            </Pressable>
-                            <Pressable
-                              onPress={() => openEditFeed(sub)}
-                              hitSlop={8}
-                              accessibilityRole="button"
-                              accessibilityLabel={`Edit ${title}`}
-                            >
-                              <Ionicons
-                                name="create-outline"
-                                size={19}
-                                color={colors.textSecondary}
-                              />
-                            </Pressable>
-                            <Switch
-                              value={sub.is_enabled}
-                              onValueChange={(enabled) => handleToggleFeed(sub, enabled)}
-                              trackColor={{ false: colors.separator, true: colors.accent }}
-                            />
-                            <Pressable
-                              onPress={() => confirmDeleteFeed(sub)}
-                              hitSlop={8}
-                              accessibilityRole="button"
-                              accessibilityLabel={`Remove ${title}`}
-                            >
-                              <Ionicons
-                                name="trash-outline"
-                                size={19}
-                                color={colors.textSecondary}
-                              />
-                            </Pressable>
-                          </View>
-                        </React.Fragment>
-                      );
-                    })}
-                  </View>
-                </View>
-              ))
-            )}
-          </ScrollView>
-        ) : (
-          <ScrollView
-            contentContainerStyle={styles.page}
-            keyboardShouldPersistTaps="handled"
-            showsVerticalScrollIndicator={false}
-          >
-            {/* Custom Categories CRUD */}
-            <Text style={[type.caption, styles.sectionLabel, { color: colors.textSecondary }]}>
-              CUSTOM CATEGORIES
-            </Text>
-            <View style={[...cardStyle, styles.addCard]}>
-              <View style={styles.createCatRow}>
-                <TextInput
-                  style={[
-                    type.body,
-                    styles.input,
-                    styles.flexInput,
-                    { backgroundColor: colors.grouped, color: colors.text },
-                  ]}
-                  placeholder="New category name"
-                  placeholderTextColor={colors.textTertiary}
-                  value={newCategoryInput}
-                  onChangeText={setNewCategoryInput}
-                  returnKeyType="done"
-                  onSubmitEditing={() => {
-                    if (newCategoryInput.trim()) {
-                      createCategoryMutation.mutate(newCategoryInput);
+                {showAdd ? (
+                  <AddFeedCard
+                    availableCategories={availableCategories}
+                    isPending={addFeedMutation.isPending}
+                    onSubmit={(payload, onSuccessReset) =>
+                      addFeedMutation.mutate({ payload, onSuccessReset })
                     }
-                  }}
-                />
-                <Pressable
-                  onPress={() => createCategoryMutation.mutate(newCategoryInput)}
-                  disabled={createCategoryMutation.isPending || !newCategoryInput.trim()}
-                  style={({ pressed }) => [
-                    styles.inlineAddBtn,
-                    {
-                      backgroundColor: colors.accent,
-                      opacity:
-                        createCategoryMutation.isPending || !newCategoryInput.trim() || pressed
-                          ? 0.5
-                          : 1,
-                    },
-                  ]}
-                >
-                  <Text style={[type.label, { color: colors.onAccent }]}>Add</Text>
-                </Pressable>
-              </View>
-            </View>
-
-            {customCategories.length > 0 ? (
-              <View style={[...cardStyle, styles.addCard]}>
-                {customCategories.map((cat, idx) => {
-                  const assignedCount = Object.values(categoryOverrides).filter(
-                    (name) => name.toLowerCase() === cat.name.toLowerCase()
-                  ).length;
-                  const isEditing = editingCatId === cat.id;
-
-                  return (
-                    <React.Fragment key={cat.id}>
-                      {idx > 0 ? (
-                        <View
-                          style={[styles.separator, { backgroundColor: colors.separator }]}
-                        />
-                      ) : null}
-                      <View style={styles.catRow}>
-                        {isEditing ? (
-                          <View style={styles.renameRow}>
-                            <TextInput
-                              style={[
-                                type.body,
-                                styles.input,
-                                styles.flexInput,
-                                { backgroundColor: colors.grouped, color: colors.text },
-                              ]}
-                              value={editingCatName}
-                              onChangeText={setEditingCatName}
-                              autoFocus
-                              returnKeyType="done"
-                              onSubmitEditing={() =>
-                                renameCategoryMutation.mutate({
-                                  id: cat.id,
-                                  name: editingCatName,
-                                })
-                              }
-                            />
-                            <Pressable
-                              onPress={() =>
-                                renameCategoryMutation.mutate({
-                                  id: cat.id,
-                                  name: editingCatName,
-                                })
-                              }
-                              hitSlop={8}
-                              accessibilityLabel="Save category name"
-                            >
-                              <Ionicons name="checkmark" size={22} color={colors.accent} />
-                            </Pressable>
-                            <Pressable
-                              onPress={() => {
-                                setEditingCatId(null);
-                                setEditingCatName('');
-                              }}
-                              hitSlop={8}
-                              accessibilityLabel="Cancel rename"
-                            >
-                              <Ionicons name="close" size={22} color={colors.textSecondary} />
-                            </Pressable>
-                          </View>
-                        ) : (
-                          <>
-                            <View style={styles.feedInfo}>
-                              <Text style={[type.body, { color: colors.text }]} numberOfLines={1}>
-                                {cat.name}
-                              </Text>
-                              <Text style={[type.caption, { color: colors.textTertiary }]}>
-                                {assignedCount} feed{assignedCount === 1 ? '' : 's'}
-                              </Text>
-                            </View>
-                            <Pressable
-                              onPress={() => {
-                                setEditingCatId(cat.id);
-                                setEditingCatName(cat.name);
-                              }}
-                              hitSlop={8}
-                              accessibilityLabel={`Rename ${cat.name}`}
-                            >
-                              <Ionicons
-                                name="create-outline"
-                                size={19}
-                                color={colors.textSecondary}
-                              />
-                            </Pressable>
-                            <Pressable
-                              onPress={() => confirmDeleteCategory(cat, assignedCount)}
-                              hitSlop={8}
-                              accessibilityLabel={`Delete ${cat.name}`}
-                            >
-                              <Ionicons
-                                name="trash-outline"
-                                size={19}
-                                color={colors.textSecondary}
-                              />
-                            </Pressable>
-                          </>
-                        )}
-                      </View>
-                    </React.Fragment>
-                  );
-                })}
-              </View>
-            ) : (
-              <Text
-                style={[type.caption, styles.helperText, { color: colors.textSecondary }]}
-              >
-                No custom categories yet. Create one above or while adding a feed.
-              </Text>
-            )}
-
-            {/* Curated Topics */}
-            <View style={[styles.sectionHeaderRow, styles.topicsHeader]}>
-              <Text style={[type.caption, styles.sectionLabel, { color: colors.textSecondary }]}>
-                CURATED TOPICS
-              </Text>
-              {topicsDirty ? (
-                <Pressable
-                  onPress={() => saveTopicsMutation.mutate(currentSelectedTopics)}
-                  disabled={saveTopicsMutation.isPending}
-                  hitSlop={8}
-                >
-                  <Text style={[type.label, { color: colors.accent }]}>
-                    {saveTopicsMutation.isPending ? 'Saving…' : 'Save'}
-                  </Text>
-                </Pressable>
-              ) : null}
-            </View>
-            <View style={cardStyle}>
-              <View style={styles.topicsBody}>
-                <Text style={[type.caption, { color: colors.textSecondary }]}>
-                  Selected topics auto-subscribe you to curated feeds. Your custom feeds are kept.
-                </Text>
-                <View style={styles.topicsGrid}>
-                  {topics.map((topic: TopicItem) => {
-                    const selected = currentSelectedTopics.includes(topic.id);
-                    return (
-                      <Pressable
-                        key={topic.id}
-                        onPress={() => handleToggleTopic(topic.id)}
-                        style={[
-                          styles.topicChip,
-                          {
-                            backgroundColor: selected ? colors.accent : colors.grouped,
-                            borderColor: selected ? colors.accent : colors.separator,
-                          },
-                        ]}
-                      >
-                        <Ionicons
-                          name={safeIconName(topic.icon)}
-                          size={15}
-                          color={selected ? colors.onAccent : colors.textSecondary}
-                        />
-                        <Text
-                          style={[
-                            type.caption,
-                            {
-                              color: selected ? colors.onAccent : colors.text,
-                              fontWeight: '500',
-                            },
-                          ]}
-                        >
-                          {topic.label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
+                  />
+                ) : null}
+              </>
+            }
+            ListEmptyComponent={
+              subsLoading ? (
+                <View style={styles.center}>
+                  <ActivityIndicator color={colors.accent} />
                 </View>
-                <Text
-                  style={[
-                    type.caption,
-                    { color: topicLimitHit ? colors.danger : colors.textSecondary },
-                  ]}
-                >
-                  {topicLimitHit
-                    ? `You can pick up to ${MAX_TOPICS} topics. Remove one to add another.`
-                    : `${currentSelectedTopics.length}/${MAX_TOPICS} selected`}
-                </Text>
-              </View>
-            </View>
-          </ScrollView>
+              ) : (
+                <EmptyState
+                  icon="logo-rss"
+                  title="No Subscriptions"
+                  message="Tap Add above to subscribe to an RSS feed or pick topics in Categories."
+                />
+              )
+            }
+          />
+        ) : (
+          <CategoriesTab
+            customCategories={customCategories}
+            categoryOverrides={categoryOverrides}
+            topics={topics}
+            currentSelectedTopics={currentSelectedTopics}
+            topicsDirty={topicsDirty}
+            topicLimitHit={topicLimitHit}
+            isCreatingCategory={createCategoryMutation.isPending}
+            isSavingTopics={saveTopicsMutation.isPending}
+            onCreateCategory={(rawName, onSuccessReset) =>
+              createCategoryMutation.mutate({ rawName, onSuccessReset })
+            }
+            onRenameCategory={(id, name, onSuccessReset) =>
+              renameCategoryMutation.mutate({ id, name, onSuccessReset })
+            }
+            onDeleteCategory={confirmDeleteCategory}
+            onToggleTopic={handleToggleTopic}
+            onSaveTopics={() => saveTopicsMutation.mutate(currentSelectedTopics)}
+          />
         )}
       </KeyboardAvoidingView>
 
-      {/* Edit Feed Modal */}
-      <Modal
-        visible={Boolean(editingSub)}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setEditingSub(null)}
-      >
-        <View style={styles.modalBackdrop}>
-          <KeyboardAvoidingView
-            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-            style={styles.modalCenter}
-          >
-            <View
-              style={[
-                styles.modalCard,
-                { backgroundColor: colors.card, borderColor: colors.separator },
-              ]}
-            >
-              <View style={styles.modalHeader}>
-                <Text style={[type.headline, { color: colors.text }]}>Edit Feed</Text>
-                <Pressable onPress={() => setEditingSub(null)} hitSlop={8}>
-                  <Ionicons name="close" size={22} color={colors.textSecondary} />
-                </Pressable>
-              </View>
-
-              <Text style={[type.caption, { color: colors.textTertiary }]} numberOfLines={1}>
-                {editingSub?.source.canonical_url}
-              </Text>
-
-              <TextInput
-                style={inputStyle}
-                placeholder="Feed name"
-                placeholderTextColor={colors.textTertiary}
-                value={editFeedName}
-                onChangeText={setEditFeedName}
-              />
-
-              <CategoryPicker
-                categories={availableCategories}
-                value={editFeedCategory}
-                isCreatingNew={isCreatingEditCat}
-                newCategoryName={newEditCatName}
-                onSelectCategory={(cat) => {
-                  setEditFeedCategory(cat);
-                  setIsCreatingEditCat(false);
-                  setNewEditCatName('');
-                }}
-                onStartCreateNew={() => setIsCreatingEditCat(true)}
-                onChangeNewCategoryName={setNewEditCatName}
-              />
-
-              <View style={styles.modalActions}>
-                <Pressable
-                  onPress={() => setEditingSub(null)}
-                  style={[styles.modalBtn, { backgroundColor: colors.grouped }]}
-                >
-                  <Text style={[type.label, { color: colors.text }]}>Cancel</Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => editFeedMutation.mutate()}
-                  disabled={editFeedMutation.isPending}
-                  style={[
-                    styles.modalBtn,
-                    {
-                      backgroundColor: colors.accent,
-                      opacity: editFeedMutation.isPending ? 0.6 : 1,
-                    },
-                  ]}
-                >
-                  {editFeedMutation.isPending ? (
-                    <ActivityIndicator size="small" color={colors.onAccent} />
-                  ) : (
-                    <Text style={[type.label, { color: colors.onAccent }]}>Save</Text>
-                  )}
-                </Pressable>
-              </View>
-            </View>
-          </KeyboardAvoidingView>
-        </View>
-      </Modal>
+      <EditFeedModal
+        sub={editingSub}
+        initialCategory={editingSub ? getEffectiveCategory(editingSub) : DEFAULT_CATEGORY}
+        availableCategories={availableCategories}
+        isPending={editFeedMutation.isPending}
+        onClose={() => setEditingSub(null)}
+        onSave={(payload) => editFeedMutation.mutate(payload)}
+      />
     </SafeAreaView>
   );
 }
@@ -1176,9 +846,18 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm + 4,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  headerBackBtn: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerSpacer: {
+    width: 44,
   },
   segmentWrapper: {
     paddingHorizontal: spacing.md,
@@ -1192,6 +871,7 @@ const styles = StyleSheet.create({
   },
   segmentButton: {
     flex: 1,
+    minHeight: 38,
     alignItems: 'center',
     justifyContent: 'center',
     paddingVertical: spacing.xs + 3,
@@ -1209,14 +889,35 @@ const styles = StyleSheet.create({
     marginBottom: spacing.sm,
   },
   sectionLabel: {
-    fontWeight: '500',
+    fontFamily: fonts.medium,
     letterSpacing: 0.5,
     marginLeft: spacing.xs,
   },
-  card: {
-    borderRadius: radius.md,
+  categoryLabel: {
+    fontFamily: fonts.medium,
+    letterSpacing: 0.5,
+    marginBottom: spacing.sm,
+    marginLeft: spacing.xs,
+  },
+  sectionSpacer: {
+    height: spacing.md,
+  },
+  cardItem: {
+    borderLeftWidth: StyleSheet.hairlineWidth,
+    borderRightWidth: StyleSheet.hairlineWidth,
+  },
+  cardItemFirst: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopLeftRadius: radius.md,
+    borderTopRightRadius: radius.md,
     borderCurve: 'continuous',
-    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  cardItemLast: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomLeftRadius: radius.md,
+    borderBottomRightRadius: radius.md,
+    borderCurve: 'continuous',
     overflow: 'hidden',
   },
   cardShadow: {
@@ -1226,148 +927,12 @@ const styles = StyleSheet.create({
     shadowRadius: 3,
     elevation: 1,
   },
-  addCard: {
-    marginBottom: spacing.md,
-  },
-  addForm: {
-    gap: spacing.sm,
-    padding: spacing.md,
-  },
-  input: {
-    height: 44,
-    paddingHorizontal: spacing.md,
-    borderRadius: radius.sm,
-    borderCurve: 'continuous',
-  },
-  flexInput: {
-    flex: 1,
-  },
-  primaryButton: {
-    height: 44,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderRadius: radius.sm,
-    borderCurve: 'continuous',
-  },
-  validatingRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  categoryGroup: {
-    marginBottom: spacing.md,
-  },
-  categoryLabel: {
-    fontWeight: '500',
-    letterSpacing: 0.5,
-    marginBottom: spacing.sm,
-    marginLeft: spacing.xs,
-  },
   separator: {
     height: StyleSheet.hairlineWidth,
     marginLeft: spacing.md,
   },
-  feedRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm + 2,
-    paddingVertical: spacing.sm + 2,
-    paddingHorizontal: spacing.md,
-  },
-  feedLogo: {
-    width: 20,
-    height: 20,
-    borderRadius: 4,
-  },
-  feedInfo: {
-    flex: 1,
-    gap: 2,
-  },
   center: {
     paddingVertical: spacing.xl,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  createCatRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    padding: spacing.md,
-  },
-  inlineAddBtn: {
-    height: 44,
-    paddingHorizontal: spacing.md,
-    borderRadius: radius.sm,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  catRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.md,
-    paddingVertical: spacing.sm + 4,
-    paddingHorizontal: spacing.md,
-  },
-  renameRow: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  helperText: {
-    marginLeft: spacing.xs,
-    marginBottom: spacing.md,
-  },
-  topicsHeader: {
-    marginTop: spacing.md,
-  },
-  topicsBody: {
-    padding: spacing.md,
-    gap: spacing.md,
-  },
-  topicsGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.sm,
-  },
-  topicChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs + 2,
-    paddingHorizontal: spacing.sm + 4,
-    paddingVertical: spacing.xs + 4,
-    borderRadius: radius.full,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.45)',
-    justifyContent: 'center',
-    paddingHorizontal: spacing.md,
-  },
-  modalCenter: {
-    width: '100%',
-  },
-  modalCard: {
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: spacing.md,
-    gap: spacing.sm + 2,
-  },
-  modalHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  modalActions: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-    marginTop: spacing.xs,
-  },
-  modalBtn: {
-    flex: 1,
-    height: 44,
-    borderRadius: radius.sm,
     alignItems: 'center',
     justifyContent: 'center',
   },

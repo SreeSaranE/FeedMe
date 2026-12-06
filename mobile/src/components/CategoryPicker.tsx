@@ -47,6 +47,7 @@ export const CategoryPicker: React.FC<CategoryPickerProps> = ({
         }}
         accessibilityRole="button"
         accessibilityLabel={`Category: ${displayLabel}`}
+        accessibilityState={{ expanded: open }}
         style={({ pressed }) => [
           styles.trigger,
           { backgroundColor: colors.grouped, borderColor: colors.separator },
@@ -87,13 +88,18 @@ export const CategoryPicker: React.FC<CategoryPickerProps> = ({
                     onSelectCategory(cat);
                     setOpen(false);
                   }}
+                  accessibilityRole="button"
+                  accessibilityLabel={cat}
+                  accessibilityState={{ selected }}
                   style={({ pressed }) => [
                     styles.item,
                     selected && { backgroundColor: colors.card },
                     pressed && { opacity: 0.7 },
                   ]}
                 >
-                  <Text style={[type.body, { color: colors.text }]}>{cat}</Text>
+                  <Text style={[type.body, styles.itemLabel, { color: colors.text }]} numberOfLines={1}>
+                    {cat}
+                  </Text>
                   {selected ? (
                     <Ionicons name="checkmark" size={18} color={colors.accent} />
                   ) : null}
@@ -105,6 +111,9 @@ export const CategoryPicker: React.FC<CategoryPickerProps> = ({
                 onStartCreateNew();
                 setOpen(false);
               }}
+              accessibilityRole="button"
+              accessibilityLabel="Create new category"
+              accessibilityState={{ selected: isCreatingNew }}
               style={({ pressed }) => [
                 styles.item,
                 styles.newItemRow,
@@ -115,7 +124,9 @@ export const CategoryPicker: React.FC<CategoryPickerProps> = ({
             >
               <View style={styles.newCategoryRow}>
                 <Ionicons name="add-circle-outline" size={18} color={colors.accent} />
-                <Text style={[type.body, { color: colors.accent }]}>Create new category</Text>
+                <Text style={[type.body, styles.itemLabel, { color: colors.accent }]} numberOfLines={1}>
+                  Create new category
+                </Text>
               </View>
               {isCreatingNew ? (
                 <Ionicons name="checkmark" size={18} color={colors.accent} />
@@ -130,10 +141,15 @@ export const CategoryPicker: React.FC<CategoryPickerProps> = ({
           style={[
             type.body,
             styles.input,
-            { backgroundColor: colors.grouped, color: colors.text },
+            {
+              backgroundColor: colors.surface,
+              borderColor: colors.separator,
+              color: colors.text,
+            },
           ]}
           placeholder="New category name"
           placeholderTextColor={colors.textTertiary}
+          accessibilityLabel="New category name"
           value={newCategoryName}
           onChangeText={onChangeNewCategoryName}
           autoFocus
@@ -172,13 +188,19 @@ const styles = StyleSheet.create({
     maxHeight: 190,
   },
   item: {
+    minHeight: 44,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: spacing.sm,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm + 2,
   },
+  itemLabel: {
+    flex: 1,
+  },
   newCategoryRow: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
@@ -187,9 +209,11 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   input: {
-    height: 44,
+    minHeight: 44,
     paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
     borderRadius: radius.sm,
     borderCurve: 'continuous',
+    borderWidth: StyleSheet.hairlineWidth,
   },
 });

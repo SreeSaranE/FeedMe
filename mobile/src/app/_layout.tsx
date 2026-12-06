@@ -62,20 +62,14 @@ function RootNavigator() {
     <ThemeProvider value={navTheme}>
       <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.background } }}>
         <Stack.Protected
-          guard={!isAuthenticated}
-          redirectTo={onboardingCompleted ? '/' : '/welcome'}
-        >
-          <Stack.Screen name="(auth)" />
-        </Stack.Protected>
-        <Stack.Protected
-          guard={isAuthenticated && !onboardingCompleted}
-          redirectTo={isAuthenticated ? '/' : '/sign-in'}
+          guard={!isAuthenticated || !onboardingCompleted}
+          redirectTo="/"
         >
           <Stack.Screen name="(onboarding)" />
         </Stack.Protected>
         <Stack.Protected
           guard={isAuthenticated && onboardingCompleted}
-          redirectTo={isAuthenticated ? '/welcome' : '/sign-in'}
+          redirectTo="/welcome"
         >
           <Stack.Screen name="(app)" />
         </Stack.Protected>

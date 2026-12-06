@@ -32,9 +32,10 @@ export const FilterBar: React.FC<FilterBarProps> = ({
         {searchQuery.length > 0 && (
           <Pressable
             onPress={() => onSearchChange('')}
-            hitSlop={12}
+            hitSlop={14}
             accessibilityRole="button"
             accessibilityLabel="Clear search"
+            style={({ pressed }) => ({ opacity: pressed ? 0.5 : 1 })}
           >
             <Ionicons name="close-circle" size={16} color={colors.textTertiary} />
           </Pressable>
@@ -56,7 +57,8 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     marginHorizontal: spacing.md,
     paddingHorizontal: spacing.sm + 4,
-    height: 40,
+    paddingVertical: spacing.xs,
+    minHeight: 44,
     borderRadius: radius.sm,
     borderCurve: 'continuous',
   },

@@ -1,7 +1,7 @@
 import React from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 
-import { spacing, type, useTheme } from '../../theme';
+import { fonts, spacing, type, useTheme } from '../../theme';
 
 interface TakeawayListProps {
   bullets: string[];
@@ -31,8 +31,8 @@ const styles = StyleSheet.create({
     gap: spacing.sm + 2,
   },
   heading: {
+    fontFamily: fonts.semiBold,
     letterSpacing: 0.8,
-    fontWeight: '600',
   },
   row: {
     flexDirection: 'row',

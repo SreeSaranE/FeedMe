@@ -9,15 +9,185 @@ import {
   Easing,
   PanResponder,
   BackHandler,
-  AccessibilityInfo,
   useWindowDimensions,
 } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useTheme, spacing, type } from '../../theme';
+import { useTheme, spacing, radius, type } from '../../theme';
 import type { SidebarSection } from '../../features/sidebar/sections';
 import { sectionHasActive } from '../../features/sidebar/sections';
+import { useReduceMotion } from '../../features/transitions/useReduceMotion';
 import { SidebarRow, SectionHeader } from './SidebarRows';
+
+const FEED_ROW_ESTIMATED_HEIGHT = 48;
+const EXPAND_DURATION_MS = 210;
+const COLLAPSE_DURATION_MS = 190;
+
+interface SidebarSectionItemProps {
+  section: SidebarSection;
+  view: 'home' | 'saved' | 'read';
+  activeCategoryKey: string | null;
+  activeSourceId: string | null;
+  isExpanded: boolean;
+  reduceMotion: boolean;
+  onSelectCategory: (sectionKey: string) => void;
+  onSelectFeed: (sourceId: string, feedName: string) => void;
+  onToggleExpand: () => void;
+}
+
+const SidebarSectionItem: React.FC<SidebarSectionItemProps> = ({
+  section,
+  view,
+  activeCategoryKey,
+  activeSourceId,
+  isExpanded,
+  reduceMotion,
+  onSelectCategory,
+  onSelectFeed,
+  onToggleExpand,
+}) => {
+  const { colors } = useTheme();
+  const [renderFeeds, setRenderFeeds] = useState(isExpanded);
+  if (isExpanded && !renderFeeds) {
+    setRenderFeeds(true);
+  }
+
+  const [measured, setMeasured] = useState<{ count: number; height: number } | null>(null);
+  const [heightProgress] = useState(() => new Animated.Value(isExpanded ? 1 : 0));
+  const [nativeProgress] = useState(() => new Animated.Value(isExpanded ? 1 : 0));
+
+  const isExpandedRef = useRef(isExpanded);
+  const prevExpandedRef = useRef(isExpanded);
+
+  useEffect(() => {
+    isExpandedRef.current = isExpanded;
+    if (prevExpandedRef.current === isExpanded) {
+      return;
+    }
+    prevExpandedRef.current = isExpanded;
+
+    const toValue = isExpanded ? 1 : 0;
+    const duration = reduceMotion
+      ? 0
+      : isExpanded
+        ? EXPAND_DURATION_MS
+        : COLLAPSE_DURATION_MS;
+
+    Animated.parallel([
+      Animated.timing(heightProgress, {
+        toValue,
+        duration,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: false,
+      }),
+      Animated.timing(nativeProgress, {
+        toValue,
+        duration,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+    ]).start(({ finished }) => {
+      if (finished && !isExpandedRef.current) {
+        setRenderFeeds(false);
+      }
+    });
+  }, [isExpanded, reduceMotion, heightProgress, nativeProgress]);
+
+  const isSectionActive =
+    view === 'home' &&
+    activeCategoryKey !== null &&
+    activeCategoryKey === section.key &&
+    activeSourceId === null;
+
+  const contentHeight =
+    measured && measured.count === section.feeds.length
+      ? measured.height
+      : section.feeds.length * FEED_ROW_ESTIMATED_HEIGHT + spacing.xs;
+
+  const animatedHeight = heightProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, contentHeight],
+  });
+
+  const feedsTranslateY = nativeProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [reduceMotion ? 0 : -6, 0],
+  });
+
+  return (
+    <View style={styles.sectionContainer}>
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          StyleSheet.absoluteFill,
+          styles.sectionBackground,
+          {
+            backgroundColor: colors.surface,
+            opacity: nativeProgress,
+          },
+        ]}
+      />
+
+      <SectionHeader
+        label={section.label}
+        topicId={section.topicId}
+        unread={section.unread}
+        active={isSectionActive}
+        expanded={isExpanded}
+        hasFeeds={section.feeds.length > 0}
+        expandProgress={nativeProgress}
+        onSelect={() => onSelectCategory(section.key)}
+        onToggleExpand={onToggleExpand}
+      />
+
+      {renderFeeds ? (
+        <Animated.View
+          style={[styles.feedsClipContainer, { height: animatedHeight }]}
+        >
+          <Animated.View
+            style={[
+              styles.feedsContent,
+              {
+                opacity: nativeProgress,
+                transform: [{ translateY: feedsTranslateY }],
+              },
+            ]}
+            onLayout={(event) => {
+              const nextHeight = Math.ceil(event.nativeEvent.layout.height);
+              if (
+                nextHeight > 0 &&
+                (measured?.count !== section.feeds.length ||
+                  measured?.height !== nextHeight)
+              ) {
+                setMeasured({ count: section.feeds.length, height: nextHeight });
+              }
+            }}
+          >
+            {section.feeds.map((feed) => {
+              const isFeedActive =
+                view === 'home' && activeSourceId === feed.sourceId;
+              const isDisabled = feed.unread === 0;
+
+              return (
+                <SidebarRow
+                  key={feed.id}
+                  label={feed.name}
+                  logoUrl={feed.iconUrl}
+                  badge={feed.unread}
+                  indented
+                  grouped
+                  active={isFeedActive}
+                  disabled={isDisabled}
+                  onPress={() => onSelectFeed(feed.sourceId, feed.name)}
+                />
+              );
+            })}
+          </Animated.View>
+        </Animated.View>
+      ) : null}
+    </View>
+  );
+};
 
 export interface SidebarProps {
   visible: boolean;
@@ -25,12 +195,12 @@ export interface SidebarProps {
   onClosed?: () => void;
   sections: SidebarSection[];
   view: 'home' | 'saved' | 'read';
-  activeTopicId: string | null;
+  activeCategoryKey: string | null;
   activeSourceId: string | null;
   onSelectHome: () => void;
   onSelectSaved: () => void;
   onSelectRead: () => void;
-  onSelectCategory: (topicId: string) => void;
+  onSelectCategory: (sectionKey: string) => void;
   onSelectFeed: (sourceId: string, feedName: string) => void;
   onOpenSettings: () => void;
 }
@@ -41,7 +211,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onClosed,
   sections,
   view,
-  activeTopicId,
+  activeCategoryKey,
   activeSourceId,
   onSelectHome,
   onSelectSaved,
@@ -62,7 +232,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }
 
   const [progress] = useState(() => new Animated.Value(visible ? 1 : 0));
-  const [reduceMotion, setReduceMotion] = useState(false);
+  const reduceMotion = useReduceMotion();
 
   // In-memory expanded sections state
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
@@ -75,7 +245,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       const next = new Set(expandedKeys);
       let changed = false;
       for (const section of sections) {
-        if (sectionHasActive(section, activeTopicId, activeSourceId)) {
+        if (sectionHasActive(section, activeCategoryKey, activeSourceId)) {
           if (!next.has(section.key)) {
             next.add(section.key);
             changed = true;
@@ -93,28 +263,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   useEffect(() => {
     onClosedRef.current = onClosed;
   });
-
-  // Track reduce-motion accessibility setting
-  useEffect(() => {
-    let isMounted = true;
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((enabled) => {
-        if (isMounted) setReduceMotion(enabled);
-      })
-      .catch(() => {});
-
-    const sub = AccessibilityInfo.addEventListener(
-      'reduceMotionChanged',
-      (enabled: boolean) => {
-        setReduceMotion(enabled);
-      }
-    );
-
-    return () => {
-      isMounted = false;
-      sub?.remove?.();
-    };
-  }, []);
 
   // Drawer slide animation
   const prevVisibleRef = useRef(false);
@@ -165,24 +313,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return PanResponder.create({
       onStartShouldSetPanResponder: () => false,
       onMoveShouldSetPanResponder: (_, gestureState) => {
+        if (!visible) return false;
         return (
           gestureState.dx < -10 &&
           Math.abs(gestureState.dx) > Math.abs(gestureState.dy) * 1.5
         );
       },
       onMoveShouldSetPanResponderCapture: (_, gestureState) => {
+        if (!visible) return false;
         return (
           gestureState.dx < -10 &&
           Math.abs(gestureState.dx) > Math.abs(gestureState.dy) * 1.5
         );
       },
       onPanResponderMove: (_, gestureState) => {
+        if (!visible) return;
         if (width > 0) {
           const p = Math.max(0, Math.min(1, 1 + gestureState.dx / width));
           progress.setValue(p);
         }
       },
       onPanResponderRelease: (_, gestureState) => {
+        if (!visible) return;
         if (gestureState.dx < -width * 0.3 || gestureState.vx < -0.5) {
           onClose();
         } else {
@@ -195,6 +347,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }
       },
       onPanResponderTerminate: () => {
+        if (!visible) return;
         Animated.timing(progress, {
           toValue: 1,
           duration: reduceMotion ? 0 : 180,
@@ -203,7 +356,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }).start();
       },
     });
-  }, [width, progress, reduceMotion, onClose]);
+  }, [visible, width, progress, reduceMotion, onClose]);
 
   const toggleSection = (key: string) => {
     setExpandedKeys((prev) => {
@@ -232,10 +385,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
   });
 
   const isHomeActive =
-    view === 'home' && activeTopicId === null && activeSourceId === null;
+    view === 'home' && activeCategoryKey === null && activeSourceId === null;
 
   return (
-    <View style={StyleSheet.absoluteFill}>
+    <View
+      style={StyleSheet.absoluteFill}
+      pointerEvents={visible ? 'auto' : 'none'}
+      accessibilityViewIsModal={true}
+      aria-modal={true}
+      onAccessibilityEscape={onClose}
+    >
       {/* Dimmed backdrop */}
       <Animated.View
         style={[
@@ -267,8 +426,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           },
           scheme === 'light' && styles.drawerShadow,
         ]}
-        accessibilityViewIsModal={true}
-        aria-modal={true}
+        onAccessibilityEscape={onClose}
         {...panResponder.panHandlers}
       >
         {/* Header row */}
@@ -334,51 +492,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {/* Sections & Feeds */}
           <View style={styles.group}>
             {sections.map((section) => {
-              const isSectionActive =
-                view === 'home' &&
-                section.topicId !== null &&
-                activeTopicId === section.topicId &&
-                activeSourceId === null;
-              const isExpanded = expandedKeys.has(section.key);
+              const isExpanded =
+                expandedKeys.has(section.key) && section.feeds.length > 0;
 
               return (
-                <View key={section.key}>
-                  <SectionHeader
-                    label={section.label}
-                    topicId={section.topicId}
-                    unread={section.unread}
-                    active={isSectionActive}
-                    expanded={isExpanded}
-                    hasFeeds={section.feeds.length > 0}
-                    onSelect={
-                      section.topicId !== null
-                        ? () => onSelectCategory(section.topicId!)
-                        : undefined
-                    }
-                    onToggleExpand={() => toggleSection(section.key)}
-                  />
-
-                  {isExpanded
-                    ? section.feeds.map((feed) => {
-                        const isFeedActive =
-                          view === 'home' && activeSourceId === feed.sourceId;
-                        const isDisabled = feed.unread === 0;
-
-                        return (
-                          <SidebarRow
-                            key={feed.id}
-                            label={feed.name}
-                            logoUrl={feed.iconUrl}
-                            badge={feed.unread}
-                            indented
-                            active={isFeedActive}
-                            disabled={isDisabled}
-                            onPress={() => onSelectFeed(feed.sourceId, feed.name)}
-                          />
-                        );
-                      })
-                    : null}
-                </View>
+                <SidebarSectionItem
+                  key={section.key}
+                  section={section}
+                  view={view}
+                  activeCategoryKey={activeCategoryKey}
+                  activeSourceId={activeSourceId}
+                  isExpanded={isExpanded}
+                  reduceMotion={reduceMotion}
+                  onSelectCategory={onSelectCategory}
+                  onSelectFeed={onSelectFeed}
+                  onToggleExpand={() => toggleSection(section.key)}
+                />
               );
             })}
           </View>
@@ -398,16 +527,17 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     borderRightWidth: StyleSheet.hairlineWidth,
+    elevation: 16,
   },
   drawerShadow: {
     shadowColor: '#000000',
     shadowOffset: { width: 2, height: 0 },
     shadowOpacity: 0.1,
     shadowRadius: 8,
-    elevation: 16,
   },
   header: {
-    height: 52,
+    minHeight: 52,
+    paddingVertical: spacing.xs,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -431,6 +561,25 @@ const styles = StyleSheet.create({
   },
   group: {
     paddingVertical: spacing.xs,
+  },
+  sectionContainer: {
+    marginHorizontal: spacing.sm,
+    marginVertical: 2,
+    borderRadius: radius.md,
+    overflow: 'hidden',
+  },
+  sectionBackground: {
+    borderRadius: radius.md,
+  },
+  feedsClipContainer: {
+    overflow: 'hidden',
+  },
+  feedsContent: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    paddingBottom: spacing.xs,
   },
   categoriesCaption: {
     paddingHorizontal: spacing.md,

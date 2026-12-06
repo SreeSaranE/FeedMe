@@ -1,0 +1,676 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FeedMe – Onboarding</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  /* Exact tokens from mobile-BYOK/src/theme.ts */
+  :root {
+    --bg: #FFFFFF;
+    --surface: #F4F4F5;
+    --text: #111113;
+    --text-secondary: #6B6B73;
+    --text-tertiary: #9A9AA2;
+    --separator: #E4E4E7;
+    --accent: #2563EB;
+    --danger: #DC2626;
+    --dot-done: #A1A1AA;
+    --dot-upcoming: #E4E4E7;
+    --curve: #D4D4D8;
+    --font: Poppins, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: #E5E5E5;
+    font-family: var(--font);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button, input { font-family: inherit; }
+
+  /* Board: all four screens side by side */
+  .board {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 40px;
+    padding: 56px 32px;
+  }
+  .frame {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .frame-label {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  /* One phone screen (390x844) matching StepShell.tsx */
+  .screen {
+    position: relative;
+    width: 390px;
+    height: 844px;
+    padding-top: 12px;
+    padding-bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    border-radius: 28px;
+    overflow: hidden;
+    box-shadow: 0 20px 40px rgba(0, 0, 0, 0.12);
+    scroll-margin-top: 24px;
+    isolation: isolate;
+  }
+
+  /* Continuous Bézier background curves from OnboardingIllustration.tsx */
+  .illustration {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 0;
+  }
+  .illustration path {
+    fill: none;
+    stroke: var(--curve);
+    stroke-width: 2.4;
+    stroke-opacity: 0.9;
+    stroke-linecap: round;
+  }
+
+  /* OnboardingTopBar.tsx: BAR_HEIGHT = 48 */
+  .topbar {
+    position: relative;
+    z-index: 1;
+    height: 48px;
+    padding: 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+  .side {
+    width: 44px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+  }
+  .back {
+    width: 44px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    color: var(--text);
+    text-decoration: none;
+    transition: opacity 150ms ease;
+  }
+  .back:hover { opacity: 0.55; }
+
+  /* ProgressDots.tsx */
+  .dots {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .dots span {
+    height: 5px;
+    width: 6px;
+    border-radius: 2.5px;
+    background: var(--dot-upcoming);
+  }
+  .dots span.done { background: var(--dot-done); }
+  .dots span.on { width: 22px; background: var(--text); }
+
+  /* StepShell.tsx content & footer */
+  .content {
+    position: relative;
+    z-index: 1;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    scrollbar-width: none;
+  }
+  .content::-webkit-scrollbar { display: none; }
+
+  .footer {
+    position: relative;
+    z-index: 1;
+    padding: 8px 24px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .footer-centered {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+  }
+
+  /* Typography matching theme.ts */
+  .brand-kicker {
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+    color: var(--text-secondary);
+  }
+  h1 {
+    margin: 0;
+    font-size: 28px;
+    font-weight: 700;
+    line-height: 34px;
+    letter-spacing: -0.5px;
+    color: var(--text);
+  }
+  .title-tall {
+    line-height: 36px;
+  }
+  .welcome-header {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .welcome-header h1 {
+    margin-top: 4px;
+  }
+  .subtitle {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 400;
+    line-height: 22px;
+    color: var(--text-secondary);
+  }
+  .caption {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 18px;
+    color: var(--text-secondary);
+    text-align: center;
+  }
+  .caption.danger { color: var(--danger); }
+
+  /* PrimaryButton & SecondaryButton from StepShell.tsx */
+  .btn-primary {
+    height: 52px;
+    width: 100%;
+    border: none;
+    border-radius: 12px;
+    background: var(--text);
+    color: var(--bg);
+    font-size: 16px;
+    font-weight: 600;
+    text-decoration: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: opacity 150ms ease;
+  }
+  .btn-primary:hover { opacity: 0.85; }
+  .btn-primary:disabled,
+  .btn-primary[aria-disabled="true"] {
+    opacity: 0.35;
+    pointer-events: none;
+  }
+
+  .btn-secondary {
+    height: 44px;
+    width: 100%;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 15px;
+    font-weight: 500;
+    text-decoration: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: opacity 150ms ease;
+  }
+  .btn-secondary:hover { opacity: 0.65; }
+
+  /* Step 1 · Topics (topics.tsx + TopicChip.tsx) */
+  .topic-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .chip {
+    height: 44px;
+    padding: 0 16px;
+    border: none;
+    border-radius: 9999px;
+    background: var(--surface);
+    color: var(--text);
+    font-size: 15px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    transition: opacity 120ms ease, background-color 150ms ease, color 150ms ease;
+  }
+  .chip:active { opacity: 0.7; }
+  .chip[aria-pressed="true"] {
+    background: var(--text);
+    color: var(--bg);
+  }
+
+  /* Step 2 · Login (replaces Connect Gemini, matching StepShell + api-key input style) */
+  .login-form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-top: 8px;
+  }
+  .input {
+    height: 48px;
+    width: 100%;
+    padding: 0 16px;
+    border: none;
+    border-radius: 12px;
+    background: var(--surface);
+    color: var(--text);
+    font-size: 15px;
+    line-height: 22px;
+  }
+  .input::placeholder { color: var(--text-tertiary); }
+  .input:focus {
+    outline: 2px solid var(--text);
+    outline-offset: 1px;
+  }
+  .divider {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 4px 0;
+    font-size: 13px;
+    color: var(--text-tertiary);
+  }
+  .divider::before,
+  .divider::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: var(--separator);
+  }
+  .btn-google {
+    height: 48px;
+    width: 100%;
+    border: 1px solid var(--separator);
+    border-radius: 12px;
+    background: var(--surface);
+    color: var(--text);
+    font-size: 15px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    cursor: pointer;
+    transition: opacity 150ms ease;
+  }
+  .btn-google:hover { opacity: 0.75; }
+  .error-text {
+    margin: 0;
+    font-size: 13px;
+    line-height: 18px;
+    color: var(--danger);
+    display: none;
+  }
+  .error-text.show { display: block; }
+
+  /* Step 3 · Finish (finish.tsx) */
+  .topics-summary {
+    margin: 8px 0;
+    font-size: 15px;
+    line-height: 22px;
+    color: var(--text-secondary);
+  }
+  .notice {
+    display: flex;
+    align-items: flex-start;
+    gap: 16px;
+    padding: 16px;
+    border-radius: 12px;
+    background: var(--surface);
+  }
+  .notice svg {
+    flex-shrink: 0;
+    color: var(--accent);
+  }
+  .notice p {
+    margin: 0;
+    font-size: 13px;
+    line-height: 18px;
+    color: var(--text);
+  }
+
+  @media (max-width: 430px) {
+    .board { padding: 24px 0; gap: 24px; }
+    .frame-label { padding-left: 16px; }
+    .screen { width: 100vw; border-radius: 0; }
+  }
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="chevron-back" viewBox="0 0 26 26">
+    <path d="M16 6l-7 7 7 7" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="checkmark-circle" viewBox="0 0 20 20">
+    <circle cx="10" cy="10" r="9" fill="currentColor"/>
+    <path d="M6.2 10.2l2.5 2.5 5.1-5.2" stroke="#FFFFFF" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="logo-google" viewBox="0 0 18 18">
+    <path fill="#4285F4" d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.7-1.57 2.68-3.88 2.68-6.62z"/>
+    <path fill="#34A853" d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.92-2.26c-.8.54-1.84.86-3.04.86-2.34 0-4.32-1.58-5.03-3.71H.96v2.33A9 9 0 0 0 9 18z"/>
+    <path fill="#FBBC05" d="M3.97 10.71a5.41 5.41 0 0 1 0-3.42V4.96H.96a9 9 0 0 0 0 8.08l3.01-2.33z"/>
+    <path fill="#EA4335" d="M9 3.58c1.32 0 2.51.45 3.44 1.35l2.58-2.59A8.96 8.96 0 0 0 9 0 9 9 0 0 0 .96 4.96l3.01 2.33C4.68 5.16 6.66 3.58 9 3.58z"/>
+  </symbol>
+</svg>
+
+<main class="board">
+
+  <!-- 1 · Welcome (mobile-BYOK/src/app/(onboarding)/welcome.tsx) -->
+  <section class="frame">
+    <div class="frame-label">1 · Welcome</div>
+    <div class="screen" id="welcome">
+      <svg class="illustration" viewBox="0 0 390 844" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M 0 399.2 C 97.5 371.4, 175.5 202.6, 292.5 118.2 C 343.2 92.8, 370.5 123.2, 390 123.2"/>
+        <path d="M 0 548.6 C 85.8 573.9, 175.5 531.7, 253.5 531.7 C 319.8 531.7, 358.8 599.2, 390 637.2"/>
+      </svg>
+
+      <div class="topbar">
+        <div class="side"></div>
+        <div class="dots" aria-label="Step 1 of 4">
+          <span class="on"></span><span></span><span></span><span></span>
+        </div>
+        <div class="side"></div>
+      </div>
+
+      <div class="content">
+        <div class="welcome-header">
+          <span class="brand-kicker">FeedMe</span>
+          <h1 class="title-tall">A little less scrolling,<br>a lot more knowing.</h1>
+        </div>
+        <p class="subtitle">All your favorite reads, in one place. Discover interesting stories, catch up on what matters, and let AI do the summarizing for you.</p>
+      </div>
+
+      <div class="footer">
+        <a class="btn-primary" href="#topics">Let's get started</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2 · Topics (mobile-BYOK/src/app/(onboarding)/topics.tsx) -->
+  <section class="frame">
+    <div class="frame-label">2 · Topics</div>
+    <div class="screen" id="topics">
+      <svg class="illustration" viewBox="0 0 390 844" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M 0 123.2 C 70.2 131.7, 124.8 42.2, 171.6 0"/>
+        <path d="M 0 637.2 C 109.2 687.9, 241.8 677.7, 390 694.6"/>
+      </svg>
+
+      <div class="topbar">
+        <div class="side">
+          <a class="back" href="#welcome" aria-label="Back"><svg width="26" height="26" aria-hidden="true"><use href="#chevron-back"/></svg></a>
+        </div>
+        <div class="dots" aria-label="Step 2 of 4">
+          <span class="done"></span><span class="on"></span><span></span><span></span>
+        </div>
+        <div class="side"></div>
+      </div>
+
+      <div class="content">
+        <h1>What's caught your interest lately?</h1>
+        <p class="subtitle">Pick the topics you enjoy reading about. We'll find interesting stories and bring them all together in your feed.</p>
+        <div class="topic-grid" id="topicGrid"></div>
+      </div>
+
+      <div class="footer">
+        <div class="footer-centered">
+          <p class="caption" id="topicsHelper" aria-live="polite">No worries, you can always change these later!</p>
+          <a class="btn-primary" id="topicsContinue" href="#login">Sounds good, continue</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3 · Login (replaces Connect Gemini in mobile-BYOK flow) -->
+  <section class="frame">
+    <div class="frame-label">3 · Login</div>
+    <div class="screen" id="login">
+      <svg class="illustration" viewBox="0 0 390 844" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M 179.4 0 C 202.8 118.2, 296.4 265.9, 390 249.0"/>
+        <path d="M 0 694.6 C 136.5 711.5, 163.8 489.5, 265.2 371.4 C 319.8 320.7, 358.8 316.5, 390 316.5"/>
+      </svg>
+
+      <div class="topbar">
+        <div class="side">
+          <a class="back" href="#topics" aria-label="Back"><svg width="26" height="26" aria-hidden="true"><use href="#chevron-back"/></svg></a>
+        </div>
+        <div class="dots" aria-label="Step 3 of 4">
+          <span class="done"></span><span class="done"></span><span class="on"></span><span></span>
+        </div>
+        <div class="side"></div>
+      </div>
+
+      <div class="content">
+        <h1 id="loginTitle">Sign in</h1>
+        <p class="subtitle" id="loginSubtitle">Sign in to save your topics and sync AI-summarized digests across your devices.</p>
+
+        <form class="login-form" id="loginForm" novalidate>
+          <input class="input" id="emailInput" type="email" placeholder="Email" autocomplete="email" aria-label="Email">
+          <input class="input" id="passwordInput" type="password" placeholder="Password" autocomplete="current-password" aria-label="Password">
+          <p class="error-text" id="loginError" role="alert"></p>
+
+          <div class="divider">or</div>
+
+          <button class="btn-google" type="button" id="googleBtn">
+            <svg width="18" height="18" aria-hidden="true"><use href="#logo-google"/></svg>
+            Continue with Google
+          </button>
+        </form>
+      </div>
+
+      <div class="footer">
+        <button class="btn-secondary" type="button" id="authToggleBtn">Create account</button>
+        <button class="btn-primary" type="submit" form="loginForm" id="loginContinueBtn">Continue</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4 · Finish (mobile-BYOK/src/app/(onboarding)/finish.tsx) -->
+  <section class="frame">
+    <div class="frame-label">4 · Finish</div>
+    <div class="screen" id="finish">
+      <svg class="illustration" viewBox="0 0 390 844" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M 0 249.0 C 85.8 232.1, 202.8 151.9, 319.8 0"/>
+        <path d="M 0 316.5 C 109.2 333.4, 241.8 388.2, 304.2 548.6 C 343.2 658.3, 319.8 801.8, 249.6 844"/>
+      </svg>
+
+      <div class="topbar">
+        <div class="side">
+          <a class="back" href="#login" aria-label="Back"><svg width="26" height="26" aria-hidden="true"><use href="#chevron-back"/></svg></a>
+        </div>
+        <div class="dots" aria-label="Step 4 of 4">
+          <span class="done"></span><span class="done"></span><span class="done"></span><span class="on"></span>
+        </div>
+        <div class="side"></div>
+      </div>
+
+      <div class="content">
+        <h1 class="title-tall">That's it!<br>You're good to go.</h1>
+        <p class="subtitle">Your feed is ready and waiting. Discover new stories, catch up on your favorite topics, and let FEEDME handle the lengthy reads.</p>
+
+        <p class="topics-summary" id="finishTopics">AI · Engineering · Open Source</p>
+
+        <div class="notice">
+          <svg width="20" height="20" aria-hidden="true"><use href="#checkmark-circle"/></svg>
+          <p>You're signed in. Your first sync starts now.</p>
+        </div>
+      </div>
+
+      <div class="footer">
+        <div class="footer-centered">
+          <p class="caption">Happy reading! ❤️</p>
+          <a class="btn-primary" href="#welcome">Take me to my feed</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<script>
+  (() => {
+    const MAX_TOPICS = 10;
+    const TOPICS = [
+      { id: 'ai', label: 'AI', icon: 'M9 1.5l1.7 4.8L15.5 8l-4.8 1.7L9 14.5l-1.7-4.8L2.5 8l4.8-1.7z' },
+      { id: 'engineering', label: 'Engineering', icon: 'M14.7 6.3a3.5 3.5 0 0 1-4.8 4.8l-5.2 5.2a1.4 1.4 0 1 1-2-2l5.2-5.2a3.5 3.5 0 0 1 4.8-4.8l-2 2 2 2z' },
+      { id: 'open-source', label: 'Open Source', icon: 'M5 3.5a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm0 9a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm8-7a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM5 7.5v5m0-1c0-2.5 8-1.5 8-4' },
+      { id: 'security', label: 'Security', icon: 'M9 2L3.5 4.2v4.3c0 3.6 2.3 6.6 5.5 7.5 3.2-.9 5.5-3.9 5.5-7.5V4.2zM7 9l1.5 1.5L11.5 7.5' },
+      { id: 'startups', label: 'Startups', icon: 'M9 2.5c2.8 1.5 4.2 4.5 4 7.5l-4 3-4-3c-.2-3 1.2-6 4-7.5zM9 7.5h.01M6.5 14l2.5 2 2.5-2' },
+      { id: 'science', label: 'Science', icon: 'M7 2.5h4M7.5 2.5v4.2L4 14.2A1.3 1.3 0 0 0 5.2 16h7.6A1.3 1.3 0 0 0 14 14.2l-3.5-7.5V2.5M6 11.5h6' },
+      { id: 'space', label: 'Space', icon: 'M9 5a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm-6.5 6.5c2 1.2 11-3.8 13-5' },
+      { id: 'health', label: 'Health', icon: 'M3.5 5.5h11a1.5 1.5 0 0 1 1.5 1.5v6.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 2 13.5V7a1.5 1.5 0 0 1 1.5-1.5zm3.5 0V4a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M9 8v4.5M6.8 10.2h4.4' },
+      { id: 'fitness', label: 'Fitness', icon: 'M4.5 6.5v5M2.5 7.5v3M13.5 6.5v5M15.5 7.5v3M4.5 9h9' },
+      { id: 'sports', label: 'Sports', icon: 'M9 2.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zm0 3.2l2.4 1.8-.9 2.8h-3l-.9-2.8z' },
+      { id: 'business', label: 'Business', icon: 'M3 6h12a1.5 1.5 0 0 1 1.5 1.5v6A1.5 1.5 0 0 1 15 15H3a1.5 1.5 0 0 1-1.5-1.5v-6A1.5 1.5 0 0 1 3 6zm3.5 0V4.5A1.5 1.5 0 0 1 8 3h2a1.5 1.5 0 0 1 1.5 1.5V6' },
+      { id: 'finance', label: 'Finance', icon: 'M2.5 13l4.2-4.2 2.8 2.8 6-6M12 5.6h3.5V9' },
+      { id: 'world', label: 'World News', icon: 'M9 2.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zm-6.5 6.5h13M9 2.5c2 2 2 11 0 13-2-2-2-11 0-13z' },
+      { id: 'gaming', label: 'Gaming', icon: 'M4.5 6.5h9a2.5 2.5 0 0 1 2.4 3l-.7 3a2 2 0 0 1-3.3 1l-1.4-1.3h-3L6.1 13.5a2 2 0 0 1-3.3-1l-.7-3a2.5 2.5 0 0 1 2.4-3zM6 9.5h2M7 8.5v2M11.5 9h.01M13 10h.01' },
+      { id: 'movies', label: 'Movies & TV', icon: 'M3 4h12v10H3zm3 0v10m6-10v10M3 7.3h3m6 0h3M3 10.7h3m6 0h3' },
+      { id: 'music', label: 'Music', icon: 'M7 13.5a1.8 1.8 0 1 1-3.6 0 1.8 1.8 0 0 1 3.6 0zm7-1.5a1.8 1.8 0 1 1-3.6 0 1.8 1.8 0 0 1 3.6 0zM7 13.5V5l7-1.5V12' },
+    ];
+
+    const selected = new Set(['ai', 'engineering', 'open-source']);
+    let limitHit = false;
+
+    const topicGrid = document.getElementById('topicGrid');
+    const topicsHelper = document.getElementById('topicsHelper');
+    const topicsContinue = document.getElementById('topicsContinue');
+    const finishTopics = document.getElementById('finishTopics');
+
+    function renderTopics() {
+      topicGrid.innerHTML = TOPICS.map(t => {
+        const active = selected.has(t.id);
+        return `
+          <button type="button" class="chip" data-id="${t.id}" aria-pressed="${active}">
+            <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+              <path d="${t.icon}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>${t.label}</span>
+          </button>
+        `;
+      }).join('');
+
+      const count = selected.size;
+      topicsHelper.textContent = limitHit
+        ? `You can pick up to ${MAX_TOPICS} topics. Remove one to add another.`
+        : 'No worries, you can always change these later!';
+      topicsHelper.classList.toggle('danger', limitHit);
+
+      topicsContinue.textContent = count >= 2 ? 'Sounds good, continue' : 'Continue';
+      topicsContinue.setAttribute('aria-disabled', String(count === 0));
+
+      const labels = TOPICS.filter(t => selected.has(t.id)).map(t => t.label);
+      finishTopics.textContent = labels.length ? labels.join(' · ') : 'AI · Engineering · Open Source';
+    }
+
+    topicGrid.addEventListener('click', (e) => {
+      const chip = e.target.closest('.chip');
+      if (!chip) return;
+      const id = chip.dataset.id;
+      if (selected.has(id)) {
+        selected.delete(id);
+        limitHit = false;
+      } else if (selected.size >= MAX_TOPICS) {
+        limitHit = true;
+      } else {
+        selected.add(id);
+        limitHit = false;
+      }
+      renderTopics();
+    });
+
+    renderTopics();
+
+    /* Step 3 · Login / Create Account toggle & validation */
+    let isSignUp = false;
+    const loginTitle = document.getElementById('loginTitle');
+    const loginSubtitle = document.getElementById('loginSubtitle');
+    const loginForm = document.getElementById('loginForm');
+    const emailInput = document.getElementById('emailInput');
+    const passwordInput = document.getElementById('passwordInput');
+    const loginError = document.getElementById('loginError');
+    const authToggleBtn = document.getElementById('authToggleBtn');
+    const googleBtn = document.getElementById('googleBtn');
+
+    function setError(msg) {
+      loginError.textContent = msg;
+      loginError.classList.toggle('show', Boolean(msg));
+    }
+
+    authToggleBtn.addEventListener('click', () => {
+      isSignUp = !isSignUp;
+      setError('');
+      loginTitle.textContent = isSignUp ? 'Create account' : 'Sign in';
+      loginSubtitle.textContent = isSignUp
+        ? 'Create an account to save your topics and sync AI-summarized digests.'
+        : 'Sign in to save your topics and sync AI-summarized digests across your devices.';
+      passwordInput.placeholder = isSignUp ? 'Password (min 8 characters)' : 'Password';
+      passwordInput.autocomplete = isSignUp ? 'new-password' : 'current-password';
+      authToggleBtn.textContent = isSignUp ? 'Already have an account? Sign in' : 'Create account';
+    });
+
+    loginForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const email = emailInput.value.trim();
+      const password = passwordInput.value;
+      if (!email || !email.includes('@')) {
+        setError('Enter a valid email address.');
+        return;
+      }
+      if (password.length < 8) {
+        setError('Password must be at least 8 characters.');
+        return;
+      }
+      setError('');
+      document.getElementById('finish').scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+    });
+
+    googleBtn.addEventListener('click', () => {
+      setError('');
+      document.getElementById('finish').scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+    });
+  })();
+</script>
+</body>
+</html>

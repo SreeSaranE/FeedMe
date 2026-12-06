@@ -1,7 +1,7 @@
 import React from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 
-import { radius, spacing, type, useTheme } from '../../theme';
+import { fonts, radius, spacing, type, useTheme } from '../../theme';
 
 interface SignificanceCalloutProps {
   significance: string;
@@ -35,7 +35,7 @@ const styles = StyleSheet.create({
     gap: spacing.xs + 2,
   },
   heading: {
+    fontFamily: fonts.semiBold,
     letterSpacing: 0.8,
-    fontWeight: '600',
   },
 });

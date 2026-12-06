@@ -101,7 +101,7 @@ async function request<T>(path: string, options: RequestOptions = {}, retried = 
       signal: controller.signal,
     });
   } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
+    if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
       throw new ApiError(408, 'TIMEOUT', 'Request timed out. The server may be waking up.');
     }
     throw new ApiError(0, 'NETWORK_ERROR', 'Network request failed. Check your connection.');
@@ -133,16 +133,25 @@ async function request<T>(path: string, options: RequestOptions = {}, retried = 
     throw new ApiError(response.status, code, message, details);
   }
 
+  if (response.status === 204 || response.status === 205) {
+    return undefined as T;
+  }
   if (rawText) {
     return (await response.text()) as T;
   }
-  return (await response.json()) as T;
-}
-
-export interface ArticlePageResponse {
-  items: Article[];
-  has_more: boolean;
-  next_cursor: string | null;
+  const text = await response.text();
+  if (!text.trim()) {
+    return undefined as T;
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new ApiError(
+      response.status,
+      'INVALID_JSON',
+      'Received an unexpected response from the server.'
+    );
+  }
 }
 
 export interface ArticleStateUpdate {
@@ -205,13 +214,15 @@ export const apiClient = {
     subscriptionId: string,
     patch: { is_enabled?: boolean; custom_name?: string | null }
   ) =>
-    request<SubscriptionItem>(`/api/v1/subscriptions/${subscriptionId}`, {
+    request<SubscriptionItem>(`/api/v1/subscriptions/${encodeURIComponent(subscriptionId)}`, {
       method: 'PATCH',
       body: patch,
     }),
 
   deleteSubscription: (subscriptionId: string) =>
-    request<{ status: string }>(`/api/v1/subscriptions/${subscriptionId}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/subscriptions/${encodeURIComponent(subscriptionId)}`, {
+      method: 'DELETE',
+    }),
 
   importOpml: (opmlXml: string) =>
     request<{ added: number; skipped: number; invalid: string[] }>(
@@ -225,28 +236,8 @@ export const apiClient = {
 
   exportOpml: () => request<string>('/api/v1/subscriptions/export-opml', { rawText: true }),
 
-  listArticles: (params?: {
-    topic_id?: string;
-    source_id?: string;
-    unread_only?: boolean;
-    bookmarked_only?: boolean;
-    q?: string;
-    cursor?: string;
-    limit?: number;
-  }) => {
-    const qs = new URLSearchParams();
-    if (params?.topic_id) qs.set('topic_id', params.topic_id);
-    if (params?.source_id) qs.set('source_id', params.source_id);
-    if (params?.unread_only) qs.set('unread_only', 'true');
-    if (params?.bookmarked_only) qs.set('bookmarked_only', 'true');
-    if (params?.q) qs.set('q', params.q);
-    if (params?.cursor) qs.set('cursor', params.cursor);
-    if (params?.limit) qs.set('limit', String(params.limit));
-    const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request<ArticlePageResponse>(`/api/v1/articles${suffix}`, { timeoutMs: 65_000 });
-  },
-
-  getArticle: (articleId: string) => request<Article>(`/api/v1/articles/${articleId}`),
+  getArticle: (articleId: string) =>
+    request<Article>(`/api/v1/articles/${encodeURIComponent(articleId)}`),
 
   batchArticleStates: (updates: ArticleStateUpdate[], idempotencyKey?: string) =>
     request<{ applied: number; server_time: string }>('/api/v1/article-states/batch', {

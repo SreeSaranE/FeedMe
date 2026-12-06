@@ -8,6 +8,7 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   PanResponder,
+  Platform,
   RefreshControl,
   StyleSheet,
   View,
@@ -29,6 +30,11 @@ import {
   queryLocalUnreadCountsBySource,
 } from '../../db/database';
 import { buildSidebarSections } from '../../features/sidebar/sections';
+import {
+  StaggeredTransitionItem,
+  type StaggeredTransitionController,
+  useStaggeredPageTransition,
+} from '../../features/transitions/useStaggeredPageTransition';
 import { apiClient } from '../../sync/apiClient';
 import { useSync } from '../../sync/SyncProvider';
 import { spacing, useTheme } from '../../theme';
@@ -39,6 +45,38 @@ type SidebarView = 'home' | 'saved' | 'read';
 const SCROLL_DELTA = 6;
 const SEARCH_DEBOUNCE_MS = 180;
 const SIDEBAR_EDGE_PX = 36;
+const VIEWABILITY_CONFIG = { itemVisiblePercentThreshold: 10 };
+
+interface ArticleListRowProps {
+  article: Article;
+  index: number;
+  onPress: (id: string) => void;
+  controller: StaggeredTransitionController;
+}
+
+const ArticleListRow = React.memo<ArticleListRowProps>(
+  ({ article, index, onPress, controller }) => (
+    <StaggeredTransitionItem index={index} controller={controller}>
+      <ArticleCard article={article} onPress={onPress} />
+    </StaggeredTransitionItem>
+  ),
+  (prev, next) => {
+    if (
+      prev.article !== next.article ||
+      prev.index !== next.index ||
+      prev.onPress !== next.onPress
+    ) {
+      return false;
+    }
+    if (prev.controller === next.controller) return true;
+    // Skip re-render if both previous and next states are idle
+    if (prev.controller.phase === 'idle' && next.controller.phase === 'idle') {
+      return true;
+    }
+    return false;
+  }
+);
+ArticleListRow.displayName = 'ArticleListRow';
 
 export default function FeedHomeScreen() {
   const { colors } = useTheme();
@@ -52,9 +90,8 @@ export default function FeedHomeScreen() {
 
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [view, setView] = useState<SidebarView>('home');
-  const [activeTopicId, setActiveTopicId] = useState<string | null>(null);
+  const [activeCategoryKey, setActiveCategoryKey] = useState<string | null>(null);
   const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
-  const [activeSourceName, setActiveSourceName] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [isManualRefreshing, setIsManualRefreshing] = useState(false);
@@ -87,22 +124,6 @@ export default function FeedHomeScreen() {
     }).start();
   };
 
-  const resetListPosition = () => {
-    listRef.current?.scrollToOffset({ offset: 0, animated: false });
-    lastScrollY.current = 0;
-    setRevealed(true);
-  };
-
-  const handleScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const y = e.nativeEvent.contentOffset.y;
-    const dy = y - lastScrollY.current;
-    lastScrollY.current = y;
-    if (Date.now() < ignoreScrollUntil.current && y > 0) return;
-    if (y <= 0) setRevealed(true);
-    else if (dy > SCROLL_DELTA && y > collapsibleHeight) setRevealed(false);
-    else if (dy < -SCROLL_DELTA) setRevealed(true);
-  };
-
   const handleContentSizeChange = (_w: number, h: number) => {
     if (h < lastContentHeight.current) ignoreScrollUntil.current = Date.now() + 400;
     lastContentHeight.current = h;
@@ -118,7 +139,7 @@ export default function FeedHomeScreen() {
     staleTime: 1000 * 60 * 30,
   });
 
-  const { data: localSubscriptions = [] } = useQuery({
+  const { data: localSubscriptions = [], isFetched: subsFetched } = useQuery({
     queryKey: ['local-subscriptions'],
     queryFn: () => queryLocalSubscriptions(),
     staleTime: 0,
@@ -155,28 +176,87 @@ export default function FeedHomeScreen() {
     ]
   );
 
+  const activeSection = useMemo(
+    () => (activeCategoryKey ? sections.find((s) => s.key === activeCategoryKey) ?? null : null),
+    [activeCategoryKey, sections]
+  );
+
+  const activeSubscription = useMemo(
+    () =>
+      activeSourceId
+        ? localSubscriptions.find((s) => s.source_id === activeSourceId) ?? null
+        : null,
+    [activeSourceId, localSubscriptions]
+  );
+
+  // Gracefully fall back to Home if the selected feed or category was deleted/disabled
+  const effectiveSourceId =
+    activeSourceId && (!subsFetched || activeSubscription !== null) ? activeSourceId : null;
+  const effectiveCategoryKey =
+    activeCategoryKey && (!subsFetched || activeSection !== null) ? activeCategoryKey : null;
+
+  const activeCategorySourceIds = useMemo(
+    () =>
+      view === 'home' && activeSection && effectiveCategoryKey && !effectiveSourceId
+        ? activeSection.feeds.map((f) => f.sourceId)
+        : null,
+    [view, activeSection, effectiveCategoryKey, effectiveSourceId]
+  );
+
   const effectiveFilter: 'unread' | 'bookmarked' | 'read' =
     view === 'saved' ? 'bookmarked' : view === 'read' ? 'read' : 'unread';
+
+  const pageKey = `${view}|${effectiveCategoryKey ?? ''}|${effectiveSourceId ?? ''}`;
 
   // Offline-first: UI reads strictly from local expo-sqlite (<50ms instant launch)
   const { data: articles = [], isLoading } = useQuery({
     queryKey: [
       'local-articles',
       effectiveFilter,
-      activeTopicId,
-      activeSourceId,
+      effectiveCategoryKey,
+      activeCategorySourceIds,
+      effectiveSourceId,
       debouncedQuery,
     ],
     queryFn: () =>
       queryLocalArticles({
         filter: effectiveFilter,
-        topicId: view === 'home' ? activeTopicId : null,
-        sourceId: view === 'home' ? activeSourceId : null,
+        sourceId: view === 'home' ? effectiveSourceId : null,
+        sourceIds: activeCategorySourceIds,
         searchQuery: debouncedQuery,
         limit: 250,
       }),
     staleTime: 0,
   });
+
+  const handleRestoreScroll = useCallback(
+    (offset: number) => {
+      lastScrollY.current = offset;
+      ignoreScrollUntil.current = Date.now() + 250;
+      setRevealed(offset <= collapsibleHeight);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [collapsibleHeight]
+  );
+
+  const transition = useStaggeredPageTransition({
+    pageKey,
+    items: articles,
+    isLoading,
+    listRef,
+    onRestoreScroll: handleRestoreScroll,
+  });
+
+  const handleScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const y = e.nativeEvent.contentOffset.y;
+    transition.recordScrollOffset(y);
+    const dy = y - lastScrollY.current;
+    lastScrollY.current = y;
+    if (Date.now() < ignoreScrollUntil.current && y > 0) return;
+    if (y <= 0) setRevealed(true);
+    else if (dy > SCROLL_DELTA && y > collapsibleHeight) setRevealed(false);
+    else if (dy < -SCROLL_DELTA) setRevealed(true);
+  };
 
   const handleOpenArticle = useCallback(
     (id: string) => {
@@ -186,10 +266,15 @@ export default function FeedHomeScreen() {
   );
 
   const renderArticleItem = useCallback(
-    ({ item }: { item: Article }) => (
-      <ArticleCard article={item} onPress={handleOpenArticle} />
+    ({ item, index }: { item: Article; index: number }) => (
+      <ArticleListRow
+        article={item}
+        index={index}
+        onPress={handleOpenArticle}
+        controller={transition.controller}
+      />
     ),
-    [handleOpenArticle]
+    [handleOpenArticle, transition.controller]
   );
 
   const handlePullRefresh = useCallback(async () => {
@@ -204,16 +289,17 @@ export default function FeedHomeScreen() {
   const navbarTitle = useMemo(() => {
     if (view === 'saved') return 'Bookmarks';
     if (view === 'read') return 'History';
-    if (activeSourceId && activeSourceName) return activeSourceName;
-    if (activeTopicId) {
-      const match = sections.find((s) => s.topicId === activeTopicId);
-      if (match) return match.label;
-      const topic = topics.find((t) => t.id === activeTopicId);
+    if (effectiveSourceId && activeSubscription) {
+      return activeSubscription.custom_name || activeSubscription.title;
+    }
+    if (effectiveCategoryKey && activeSection) return activeSection.label;
+    if (effectiveCategoryKey) {
+      const topic = topics.find((t) => t.id === effectiveCategoryKey);
       if (topic) return topic.label;
-      return activeTopicId;
+      return effectiveCategoryKey;
     }
     return 'FeedMe';
-  }, [view, activeSourceId, activeSourceName, activeTopicId, sections, topics]);
+  }, [view, effectiveSourceId, activeSubscription, activeSection, effectiveCategoryKey, topics]);
 
   // Swiping left-to-right from the left screen edge opens the sidebar
   const openPanResponder = useMemo(() => {
@@ -235,58 +321,62 @@ export default function FeedHomeScreen() {
     });
   }, [isSidebarOpen]);
 
-  const selectHome = () => {
-    resetListPosition();
-    setView('home');
-    setActiveTopicId(null);
-    setActiveSourceId(null);
-    setActiveSourceName(null);
+  const handleCloseSidebar = useCallback(() => {
     setIsSidebarOpen(false);
-  };
+  }, []);
 
-  const selectSaved = () => {
-    resetListPosition();
-    if (view === 'saved') {
-      setView('home');
-    } else {
-      setView('saved');
-      setActiveTopicId(null);
-      setActiveSourceId(null);
-      setActiveSourceName(null);
+  const handleSidebarClosed = useCallback(() => {
+    if (pendingSettingsRef.current) {
+      pendingSettingsRef.current = false;
+      router.push('/settings');
     }
-    setIsSidebarOpen(false);
-  };
+  }, [router]);
 
-  const selectRead = () => {
-    resetListPosition();
-    if (view === 'read') {
-      setView('home');
-    } else {
-      setView('read');
-      setActiveTopicId(null);
-      setActiveSourceId(null);
-      setActiveSourceName(null);
-    }
+  const handleOpenSettings = useCallback(() => {
+    pendingSettingsRef.current = true;
     setIsSidebarOpen(false);
-  };
+  }, []);
 
-  const selectCategory = (topicId: string) => {
-    resetListPosition();
+  const selectHome = useCallback(() => {
     setView('home');
-    setActiveTopicId(topicId);
+    setActiveCategoryKey(null);
     setActiveSourceId(null);
-    setActiveSourceName(null);
     setIsSidebarOpen(false);
-  };
+  }, []);
 
-  const selectFeed = (sourceId: string, feedName: string) => {
-    resetListPosition();
+  const selectSaved = useCallback(() => {
+    setView((prev) => {
+      if (prev === 'saved') return 'home';
+      setActiveCategoryKey(null);
+      setActiveSourceId(null);
+      return 'saved';
+    });
+    setIsSidebarOpen(false);
+  }, []);
+
+  const selectRead = useCallback(() => {
+    setView((prev) => {
+      if (prev === 'read') return 'home';
+      setActiveCategoryKey(null);
+      setActiveSourceId(null);
+      return 'read';
+    });
+    setIsSidebarOpen(false);
+  }, []);
+
+  const selectCategory = useCallback((sectionKey: string) => {
     setView('home');
-    setActiveTopicId(null);
+    setActiveCategoryKey(sectionKey);
+    setActiveSourceId(null);
+    setIsSidebarOpen(false);
+  }, []);
+
+  const selectFeed = useCallback((sourceId: string) => {
+    setView('home');
+    setActiveCategoryKey(null);
     setActiveSourceId(sourceId);
-    setActiveSourceName(feedName);
     setIsSidebarOpen(false);
-  };
+  }, []);
 
   const processingText = processingStatus.is_processing
     ? processingStatus.pending_feeds > 0
@@ -320,7 +410,7 @@ export default function FeedHomeScreen() {
       >
         <ActionBar
           title={navbarTitle}
-          articleCount={articles.length}
+          articleCount={transition.displayedItems.length}
           statusText={statusText}
           statusIsError={statusIsError}
           isSyncing={isSyncing || processingStatus.is_processing}
@@ -332,59 +422,98 @@ export default function FeedHomeScreen() {
         />
 
         <View style={styles.listArea}>
-          {isLoading ? (
+          {transition.showInitialLoader ? (
             <View style={styles.center}>
               <ActivityIndicator color={colors.accent} />
             </View>
           ) : (
-            <FlatList
-              ref={listRef}
-              data={articles}
-              keyExtractor={(item) => item.id}
-              contentContainerStyle={
-                articles.length === 0
-                  ? [styles.emptyContainer, { paddingTop: collapsibleHeight }]
-                  : [styles.listContent, { paddingTop: collapsibleHeight }]
-              }
-              showsVerticalScrollIndicator={false}
-              keyboardShouldPersistTaps="handled"
-              scrollEventThrottle={16}
-              onScroll={handleScroll}
-              onContentSizeChange={handleContentSizeChange}
-              renderItem={renderArticleItem}
-              refreshControl={
-                <RefreshControl
-                  refreshing={isManualRefreshing}
-                  onRefresh={() => {
-                    void handlePullRefresh();
-                  }}
-                  progressViewOffset={collapsibleHeight}
-                  tintColor={colors.textSecondary}
-                  colors={[colors.accent]}
-                />
-              }
-              ListEmptyComponent={
-                <EmptyState
-                  icon={isOffline ? 'cloud-offline-outline' : 'newspaper-outline'}
-                  title={
-                    isOffline
-                      ? 'No Cached Articles'
-                      : processingStatus.is_processing
-                        ? 'Preparing Your Feed'
-                        : 'No Articles Yet'
-                  }
-                  message={
-                    isOffline
-                      ? 'Connect to the internet once to download your AI digests.'
-                      : processingStatus.is_processing
-                        ? 'Fetching and summarizing your selected feeds. Articles will appear as each feed finishes.'
-                        : 'Pull down to sync or manage your feed subscriptions.'
-                  }
-                  actionLabel={isOffline ? undefined : 'Sync Now'}
-                  onAction={isOffline ? undefined : () => void refreshAndSync()}
-                />
-              }
-            />
+            <View
+              style={styles.safe}
+              pointerEvents={transition.isTransitioning ? 'none' : 'auto'}
+            >
+              <FlatList
+                ref={listRef}
+                data={transition.displayedItems}
+                extraData={transition.controller}
+                keyExtractor={(item) => item.id}
+                contentContainerStyle={
+                  transition.displayedItems.length === 0
+                    ? [styles.emptyContainer, { paddingTop: collapsibleHeight }]
+                    : [styles.listContent, { paddingTop: collapsibleHeight }]
+                }
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                keyboardDismissMode="on-drag"
+                scrollEnabled={!transition.isTransitioning}
+                scrollEventThrottle={16}
+                initialNumToRender={10}
+                maxToRenderPerBatch={8}
+                updateCellsBatchingPeriod={50}
+                windowSize={7}
+                removeClippedSubviews={Platform.OS === 'android'}
+                onScroll={handleScroll}
+                onContentSizeChange={handleContentSizeChange}
+                viewabilityConfig={VIEWABILITY_CONFIG}
+                onViewableItemsChanged={transition.onViewableItemsChanged}
+                renderItem={renderArticleItem}
+                refreshControl={
+                  <RefreshControl
+                    refreshing={isManualRefreshing}
+                    onRefresh={() => {
+                      void handlePullRefresh();
+                    }}
+                    progressViewOffset={collapsibleHeight}
+                    tintColor={colors.textSecondary}
+                    colors={[colors.accent]}
+                  />
+                }
+                ListEmptyComponent={
+                  <StaggeredTransitionItem index={0} controller={transition.controller}>
+                    {debouncedQuery ? (
+                      <EmptyState
+                        icon="search-outline"
+                        title="No Matching Articles"
+                        message={`No articles matched "${debouncedQuery}".`}
+                        actionLabel="Clear Search"
+                        onAction={() => setSearchQuery('')}
+                      />
+                    ) : view === 'saved' ? (
+                      <EmptyState
+                        icon="bookmark-outline"
+                        title="No Bookmarks Yet"
+                        message="Bookmark articles while reading to save them here for later."
+                      />
+                    ) : view === 'read' ? (
+                      <EmptyState
+                        icon="checkmark-done-outline"
+                        title="No Reading History Yet"
+                        message="Articles you read will appear here."
+                      />
+                    ) : (
+                      <EmptyState
+                        icon={isOffline ? 'cloud-offline-outline' : 'newspaper-outline'}
+                        title={
+                          isOffline
+                            ? 'No Cached Articles'
+                            : processingStatus.is_processing
+                              ? 'Preparing Your Feed'
+                              : 'No Articles Yet'
+                        }
+                        message={
+                          isOffline
+                            ? 'Connect to the internet once to download your AI digests.'
+                            : processingStatus.is_processing
+                              ? 'Fetching and summarizing your selected feeds. Articles will appear as each feed finishes.'
+                              : 'Pull down to sync or manage your feed subscriptions.'
+                        }
+                        actionLabel={isOffline ? undefined : 'Sync Now'}
+                        onAction={isOffline ? undefined : () => void refreshAndSync()}
+                      />
+                    )}
+                  </StaggeredTransitionItem>
+                }
+              />
+            </View>
           )}
 
           <Animated.View
@@ -406,10 +535,7 @@ export default function FeedHomeScreen() {
           >
             <FilterBar
               searchQuery={searchQuery}
-              onSearchChange={(text) => {
-                setSearchQuery(text);
-                resetListPosition();
-              }}
+              onSearchChange={setSearchQuery}
             />
           </Animated.View>
         </View>
@@ -417,26 +543,18 @@ export default function FeedHomeScreen() {
 
       <Sidebar
         visible={isSidebarOpen}
-        onClose={() => setIsSidebarOpen(false)}
-        onClosed={() => {
-          if (pendingSettingsRef.current) {
-            pendingSettingsRef.current = false;
-            router.push('/settings');
-          }
-        }}
+        onClose={handleCloseSidebar}
+        onClosed={handleSidebarClosed}
         sections={sections}
         view={view}
-        activeTopicId={activeTopicId}
-        activeSourceId={activeSourceId}
+        activeCategoryKey={effectiveCategoryKey}
+        activeSourceId={effectiveSourceId}
         onSelectHome={selectHome}
         onSelectSaved={selectSaved}
         onSelectRead={selectRead}
         onSelectCategory={selectCategory}
         onSelectFeed={selectFeed}
-        onOpenSettings={() => {
-          pendingSettingsRef.current = true;
-          setIsSidebarOpen(false);
-        }}
+        onOpenSettings={handleOpenSettings}
       />
     </View>
   );

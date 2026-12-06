@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
@@ -17,26 +17,40 @@ const ArticleCardBase: React.FC<ArticleCardProps> = ({ article, onPress }) => {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
 
   const showImage = Boolean(article.image_url && failedUrl !== article.image_url);
+  const imageSource = useMemo(
+    () => (article.image_url ? { uri: article.image_url } : null),
+    [article.image_url]
+  );
   const dateText = formatRelativeDate(article.published_at);
   const metaText = [dateText, article.source_name].filter(Boolean).join(' · ');
+  const statusParts = [
+    article.is_read ? 'read' : null,
+    article.is_bookmarked ? 'bookmarked' : null,
+  ].filter(Boolean);
+  const a11yLabel = [article.title, metaText, ...statusParts].filter(Boolean).join(', ');
 
   return (
     <Pressable
       onPress={() => onPress(article.id)}
       unstable_pressDelay={100}
       accessibilityRole="link"
-      accessibilityLabel={metaText ? `${article.title}, ${metaText}` : article.title}
+      accessibilityLabel={a11yLabel}
       style={({ pressed }) => [
         styles.row,
         {
           borderBottomColor: colors.separator,
           backgroundColor: pressed ? colors.surface : 'transparent',
-          opacity: article.is_read ? 0.65 : 1,
         },
       ]}
     >
       <View style={styles.textColumn}>
-        <Text style={[type.rowTitle, { color: colors.text }]} numberOfLines={3}>
+        <Text
+          style={[
+            type.rowTitle,
+            { color: article.is_read ? colors.textSecondary : colors.text },
+          ]}
+          numberOfLines={3}
+        >
           {article.title}
         </Text>
         <View style={styles.metaRow}>
@@ -50,9 +64,9 @@ const ArticleCardBase: React.FC<ArticleCardProps> = ({ article, onPress }) => {
           ) : null}
         </View>
       </View>
-      {showImage && article.image_url ? (
+      {showImage && imageSource ? (
         <Image
-          source={{ uri: article.image_url }}
+          source={imageSource}
           style={[styles.thumbnail, { backgroundColor: colors.surface }]}
           contentFit="cover"
           transition={100}

@@ -8,7 +8,7 @@ export function normalizeFeedUrl(raw: string): string {
 
   if (/^https?:\/\//i.test(url)) return url;
   if (url.startsWith('//')) return `https:${url}`;
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) return url;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return '';
 
   return `https://${url}`;
 }
@@ -21,7 +21,7 @@ export function normalizeForComparison(raw: string): string {
     const normalized = normalizeFeedUrl(raw);
     const parsed = new URL(normalized);
     const pathname = parsed.pathname.replace(/\/+$/, '');
-    return `${parsed.hostname.toLowerCase()}${pathname}${parsed.search}`;
+    return `${parsed.host.toLowerCase()}${pathname}${parsed.search}`;
   } catch {
     return normalizeFeedUrl(raw).replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase();
   }

@@ -1,8 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Animated,
   AppState,
+  Easing,
   Pressable,
   ScrollView,
   Share,
@@ -21,9 +23,11 @@ import { SignificanceCallout } from '../../../components/article/SignificanceCal
 import { TakeawayList } from '../../../components/article/TakeawayList';
 import { EmptyState } from '../../../components/EmptyState';
 import { getLocalArticleById } from '../../../db/database';
+import { PAGE_TRANSITION_CONFIG } from '../../../features/transitions/config';
+import { useReduceMotion } from '../../../features/transitions/useReduceMotion';
 import { apiClient } from '../../../sync/apiClient';
 import { useSync } from '../../../sync/SyncProvider';
-import { radius, spacing, type, useTheme } from '../../../theme';
+import { fonts, radius, spacing, type, useTheme } from '../../../theme';
 import { formatFullDate } from '../../../utils/date';
 
 const READ_AFTER_MS = 15_000;
@@ -42,10 +46,22 @@ export default function ArticleDetailScreen() {
   const router = useRouter();
   const { markArticleState } = useSync();
   const { id } = useLocalSearchParams<{ id: string }>();
+  const reduceMotion = useReduceMotion();
 
+  const [contentEnter] = useState(() => new Animated.Value(0));
   const [optimisticBookmark, setOptimisticBookmark] = useState<{ id: string; value: boolean } | null>(null);
   const [optimisticRead, setOptimisticRead] = useState<{ id: string; value: boolean } | null>(null);
   const autoReadEligibleRef = useRef<{ articleId: string; eligible: boolean } | null>(null);
+  const readReqIdRef = useRef(0);
+  const bookmarkReqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const { data: article, isLoading, error, refetch } = useQuery({
     queryKey: ['local-article', id],
@@ -58,6 +74,34 @@ export default function ArticleDetailScreen() {
   });
 
   const articleId = article?.id;
+  const articleImageUrl = article?.image_url;
+  const heroSource = useMemo(
+    () => (articleImageUrl && isSafeHttpUrl(articleImageUrl) ? { uri: articleImageUrl } : null),
+    [articleImageUrl]
+  );
+
+  // Subtle horizontal + opacity entrance once article content is ready
+  useEffect(() => {
+    if (!articleId) return;
+    if (reduceMotion) {
+      contentEnter.setValue(1);
+      return;
+    }
+    contentEnter.setValue(0);
+    const anim = Animated.timing(contentEnter, {
+      toValue: 1,
+      duration: PAGE_TRANSITION_CONFIG.itemDurationMs,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    });
+    anim.start();
+    return () => anim.stop();
+  }, [articleId, reduceMotion, contentEnter]);
+
+  const contentTranslateX = contentEnter.interpolate({
+    inputRange: [0, 1],
+    outputRange: [reduceMotion ? 0 : 18, 0],
+  });
   const articleIsRead = article?.is_read ?? false;
   const isBookmarked =
     (optimisticBookmark && optimisticBookmark.id === articleId
@@ -92,12 +136,15 @@ export default function ArticleDetailScreen() {
           return;
         }
         autoReadEligibleRef.current.eligible = false;
+        const reqId = ++readReqIdRef.current;
         setOptimisticRead({ id: articleId, value: true });
         markArticleState(articleId, { is_read: true })
           .catch(() => undefined)
-          .finally(() =>
-            setOptimisticRead((prev) => (prev?.id === articleId ? null : prev))
-          );
+          .finally(() => {
+            if (isMountedRef.current && readReqIdRef.current === reqId) {
+              setOptimisticRead((prev) => (prev?.id === articleId ? null : prev));
+            }
+          });
       }, READ_AFTER_MS);
     };
     const stop = () => clearTimeout(timer);
@@ -118,24 +165,44 @@ export default function ArticleDetailScreen() {
     autoReadEligibleRef.current = { articleId: article.id, eligible: false };
     const next = !isRead;
     const targetId = article.id;
+    const reqId = ++readReqIdRef.current;
     setOptimisticRead({ id: targetId, value: next });
     markArticleState(targetId, { is_read: next })
-      .catch(() => undefined)
-      .finally(() =>
-        setOptimisticRead((prev) => (prev?.id === targetId ? null : prev))
-      );
+      .catch((err) => {
+        if (isMountedRef.current && readReqIdRef.current === reqId) {
+          Alert.alert(
+            'Update Failed',
+            err instanceof Error ? err.message : 'Unable to update read status.'
+          );
+        }
+      })
+      .finally(() => {
+        if (isMountedRef.current && readReqIdRef.current === reqId) {
+          setOptimisticRead((prev) => (prev?.id === targetId ? null : prev));
+        }
+      });
   };
 
   const toggleBookmark = () => {
     if (!article) return;
     const next = !isBookmarked;
     const targetId = article.id;
+    const reqId = ++bookmarkReqIdRef.current;
     setOptimisticBookmark({ id: targetId, value: next });
     markArticleState(targetId, { is_bookmarked: next })
-      .catch(() => undefined)
-      .finally(() =>
-        setOptimisticBookmark((prev) => (prev?.id === targetId ? null : prev))
-      );
+      .catch((err) => {
+        if (isMountedRef.current && bookmarkReqIdRef.current === reqId) {
+          Alert.alert(
+            'Update Failed',
+            err instanceof Error ? err.message : 'Unable to update bookmark status.'
+          );
+        }
+      })
+      .finally(() => {
+        if (isMountedRef.current && bookmarkReqIdRef.current === reqId) {
+          setOptimisticBookmark((prev) => (prev?.id === targetId ? null : prev));
+        }
+      });
   };
 
   const handleShare = async () => {
@@ -150,17 +217,22 @@ export default function ArticleDetailScreen() {
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.background }]}>
       <View style={[styles.header, { borderBottomColor: colors.separator }]}>
-        <Pressable onPress={() => router.back()} hitSlop={10} accessibilityLabel="Go back">
+        <Pressable
+          onPress={() => router.back()}
+          style={styles.headerIconButton}
+          accessibilityRole="button"
+          accessibilityLabel="Go back"
+        >
           <Ionicons name="arrow-back" size={22} color={colors.text} />
         </Pressable>
         <View style={styles.headerActions}>
           <Pressable
             onPress={toggleRead}
             disabled={!article}
-            hitSlop={10}
+            style={styles.headerIconButton}
             accessibilityRole="button"
             accessibilityLabel={isRead ? 'Mark as unread' : 'Mark as read'}
-            accessibilityState={{ selected: isRead }}
+            accessibilityState={{ selected: isRead, disabled: !article }}
           >
             <Ionicons
               name={isRead ? 'checkmark-done-circle' : 'checkmark-done-circle-outline'}
@@ -171,9 +243,10 @@ export default function ArticleDetailScreen() {
           <Pressable
             onPress={toggleBookmark}
             disabled={!article}
-            hitSlop={10}
+            style={styles.headerIconButton}
             accessibilityRole="button"
-            accessibilityLabel="Toggle bookmark"
+            accessibilityLabel={isBookmarked ? 'Remove bookmark' : 'Bookmark article'}
+            accessibilityState={{ selected: isBookmarked, disabled: !article }}
           >
             <Ionicons
               name={isBookmarked ? 'bookmark' : 'bookmark-outline'}
@@ -184,9 +257,10 @@ export default function ArticleDetailScreen() {
           <Pressable
             onPress={handleShare}
             disabled={!article}
-            hitSlop={10}
+            style={styles.headerIconButton}
             accessibilityRole="button"
             accessibilityLabel="Share article"
+            accessibilityState={{ disabled: !article }}
           >
             <Ionicons name="share-outline" size={22} color={colors.text} />
           </Pressable>
@@ -208,43 +282,59 @@ export default function ArticleDetailScreen() {
           }}
         />
       ) : (
-        <ScrollView contentContainerStyle={styles.content}>
-          {article.image_url && isSafeHttpUrl(article.image_url) ? (
-            <Image
-              source={{ uri: article.image_url }}
-              style={[styles.hero, { backgroundColor: colors.surface }]}
-              contentFit="cover"
-            />
-          ) : null}
+        <Animated.View
+          style={[
+            styles.safe,
+            {
+              opacity: contentEnter,
+              transform: [{ translateX: contentTranslateX }],
+            },
+          ]}
+        >
+          <ScrollView contentContainerStyle={styles.content}>
+            {heroSource ? (
+              <Image
+                source={heroSource}
+                style={[styles.hero, { backgroundColor: colors.surface }]}
+                contentFit="cover"
+                cachePolicy="memory-disk"
+              />
+            ) : null}
 
-          <View style={styles.titleBlock}>
-            <Text style={[type.caption, { color: colors.accent, fontWeight: '600' }]}>
-              {[article.source_name, formatFullDate(article.published_at)]
-                .filter(Boolean)
-                .join(' · ')}
-            </Text>
-            <Text style={[type.title, { color: colors.text, fontSize: 24, lineHeight: 32 }]}>
-              {article.title}
-            </Text>
-          </View>
+            <View style={styles.titleBlock}>
+              <Text style={[type.caption, { color: colors.accent, fontFamily: fonts.semiBold }]}>
+                {[article.source_name, formatFullDate(article.published_at)]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </Text>
+              <Text style={[type.title, { color: colors.text, fontSize: 24, lineHeight: 32 }]}>
+                {article.title}
+              </Text>
+            </View>
 
-          <TakeawayList bullets={article.bullet_summary} />
-          <SignificanceCallout significance={article.significance} />
+            <TakeawayList bullets={article.bullet_summary} />
+            <SignificanceCallout significance={article.significance} />
 
-          <Pressable
-            onPress={() => {
-              if (!isSafeHttpUrl(article.canonical_url)) {
-                Alert.alert('Unsupported Link', 'Only HTTP and HTTPS article links can be opened.');
-                return;
-              }
-              WebBrowser.openBrowserAsync(article.canonical_url).catch(() => undefined);
-            }}
-            style={[styles.readButton, { backgroundColor: colors.accent }]}
-          >
-            <Text style={[type.label, { color: colors.onAccent }]}>Read Original Article</Text>
-            <Ionicons name="open-outline" size={16} color={colors.onAccent} />
-          </Pressable>
-        </ScrollView>
+            <Pressable
+              onPress={() => {
+                if (!isSafeHttpUrl(article.canonical_url)) {
+                  Alert.alert('Unsupported Link', 'Only HTTP and HTTPS article links can be opened.');
+                  return;
+                }
+                WebBrowser.openBrowserAsync(article.canonical_url).catch(() => undefined);
+              }}
+              accessibilityRole="link"
+              accessibilityLabel="Read Original Article"
+              style={({ pressed }) => [
+                styles.readButton,
+                { backgroundColor: colors.accent, opacity: pressed ? 0.85 : 1 },
+              ]}
+            >
+              <Text style={[type.label, { color: colors.onAccent }]}>Read Original Article</Text>
+              <Ionicons name="open-outline" size={16} color={colors.onAccent} />
+            </Pressable>
+          </ScrollView>
+        </Animated.View>
       )}
     </SafeAreaView>
   );
@@ -256,14 +346,20 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm + 4,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   headerActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.md,
+    gap: spacing.xs,
+  },
+  headerIconButton: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   center: {
     flex: 1,

@@ -107,7 +107,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const lastAttemptRef = useRef(0);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoSyncOnStartRef = useRef(profile?.auto_sync_on_start ?? true);
-  const retentionDaysRef = useRef(profile?.retention_days ?? 45);
+  const retentionDaysRef = useRef(profile?.retention_days ?? 30);
   const activeUserIdRef = useRef<string | null>(userId);
 
   useEffect(() => {
@@ -314,7 +314,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (syncAnchorTime === null) {
             syncAnchorTime = delta.server_time;
           }
-          if (delta.processing) {
+          if (page === 0 && delta.processing) {
             latestProcessing = delta.processing;
           }
           if (delta.article_states.length > 0) {

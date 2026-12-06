@@ -67,6 +67,7 @@ export const AddFeedCard: React.FC<AddFeedCardProps> = ({
           accessibilityLabel="Feed name (optional)"
           value={feedName}
           onChangeText={setFeedName}
+          maxLength={160}
         />
         <TextInput
           style={[type.body, styles.input, { backgroundColor: colors.grouped, color: colors.text }]}
@@ -78,6 +79,7 @@ export const AddFeedCard: React.FC<AddFeedCardProps> = ({
           autoCapitalize="none"
           autoCorrect={false}
           keyboardType="url"
+          maxLength={2048}
         />
 
         <CategoryPicker

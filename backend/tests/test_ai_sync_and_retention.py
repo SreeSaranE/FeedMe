@@ -620,3 +620,279 @@ async def test_sync_continuation_omits_subs_and_delta_propagates_source_update(
     assert delta.status_code == 200
     assert len(delta.json()["subscriptions"]) == 1
     assert delta.json()["subscriptions"][0]["status"] == "degraded"
+
+
+async def test_states_batch_blocks_unsubscribed_private_article_bola(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_jwks,
+) -> None:
+    """Unsubscribed users must not bookmark/read another user's private feed article."""
+    await seed_catalog(db_session)
+    u1_id = str(uuid4())
+    u2_id = str(uuid4())
+    u1_headers = {"Authorization": f"Bearer {mock_jwks(user_id=u1_id)}"}
+    u2_headers = {"Authorization": f"Bearer {mock_jwks(user_id=u2_id)}"}
+    assert (await client.get("/api/v1/me", headers=u1_headers)).status_code == 200
+    assert (await client.get("/api/v1/me", headers=u2_headers)).status_code == 200
+
+    src, art = await _make_source_and_article(
+        db_session,
+        url="https://private-bola.example.com/secret-1",
+        title="Secret Custom Article",
+        summary_status="completed",
+    )
+    db_session.add(
+        ArticleSummary(
+            article_id=art.id,
+            category_topic_id="engineering",
+            bullet_summary=["Private detail"],
+            significance="Private significance.",
+            model_used="fast-model",
+        )
+    )
+    sub = UserSubscription(user_id=u1_id, source_id=src.id, is_enabled=True)
+    db_session.add(sub)
+    await db_session.commit()
+
+    # User 2 attempts to bookmark User 1's private article -> ignored (applied=0)
+    attack = await client.post(
+        "/api/v1/article-states/batch",
+        headers=u2_headers,
+        json={"updates": [{"article_id": str(art.id), "is_bookmarked": True, "is_read": True}]},
+    )
+    assert attack.status_code == 200
+    assert attack.json()["applied"] == 0
+
+    # User 2 still cannot read detail or see it in bookmarked_only list
+    assert (await client.get(f"/api/v1/articles/{art.id}", headers=u2_headers)).status_code == 404
+    bm = await client.get("/api/v1/articles?bookmarked_only=true", headers=u2_headers)
+    assert bm.status_code == 200
+    assert bm.json()["items"] == []
+
+    # User 1 bookmarks the article, then deletes the subscription; User 1 can still unbookmark it
+    ok_bm = await client.post(
+        "/api/v1/article-states/batch",
+        headers=u1_headers,
+        json={"updates": [{"article_id": str(art.id), "is_bookmarked": True}]},
+    )
+    assert ok_bm.status_code == 200
+    assert ok_bm.json()["applied"] == 1
+
+    assert (
+        await client.delete(f"/api/v1/subscriptions/{sub.id}", headers=u1_headers)
+    ).status_code == 200
+
+    unbm = await client.post(
+        "/api/v1/article-states/batch",
+        headers=u1_headers,
+        json={"updates": [{"article_id": str(art.id), "is_bookmarked": False}]},
+    )
+    assert unbm.status_code == 200
+    assert unbm.json()["applied"] == 1
+
+
+async def test_delayed_offline_state_upload_visible_to_other_device_sync(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_jwks,
+) -> None:
+    """Offline mutation with older client_updated_at must still sync via server updated_at."""
+    await seed_catalog(db_session)
+    user_id = str(uuid4())
+    headers = {"Authorization": f"Bearer {mock_jwks(user_id=user_id)}"}
+    assert (await client.get("/api/v1/me", headers=headers)).status_code == 200
+
+    src, art = await _make_source_and_article(
+        db_session,
+        url="https://ex.com/offline-sync-1",
+        title="Offline Sync Article",
+        summary_status="completed",
+    )
+    db_session.add(UserSubscription(user_id=user_id, source_id=src.id, is_enabled=True))
+    await db_session.commit()
+
+    # Device B syncs at T2 (no states yet)
+    sync_b1 = await client.get("/api/v1/sync", headers=headers)
+    assert sync_b1.status_code == 200
+    t2 = sync_b1.json()["server_time"]
+
+    # Device A later uploads an offline bookmark made 10 minutes earlier (T1 < T2)
+    t1 = utc_now() - timedelta(minutes=10)
+    up = await client.post(
+        "/api/v1/article-states/batch",
+        headers=headers,
+        json={
+            "updates": [
+                {
+                    "article_id": str(art.id),
+                    "is_bookmarked": True,
+                    "client_updated_at": t1.isoformat(),
+                }
+            ]
+        },
+    )
+    assert up.status_code == 200
+    assert up.json()["applied"] == 1
+
+    # Device B's delta sync since T2 MUST receive Device A's delayed offline bookmark
+    sync_b2 = await client.get("/api/v1/sync", params={"since": t2}, headers=headers)
+    assert sync_b2.status_code == 200
+    states = sync_b2.json()["article_states"]
+    assert len(states) == 1
+    assert states[0]["article_id"] == str(art.id)
+    assert states[0]["is_bookmarked"] is True
+
+
+async def test_retention_cleanup_reconciles_drifted_subscriber_count(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    await seed_catalog(db_session)
+    user_id = str(uuid4())
+    db_session.add(UserProfile(id=user_id, email="drift@example.com"))
+    src_url = canonicalize_url("https://drift.example.com/rss")
+    source = RssSource(
+        canonical_url=src_url,
+        url_hash=hash_url(src_url),
+        title="Drift Feed",
+        subscriber_count=99,
+    )
+    db_session.add(source)
+    await db_session.flush()
+    db_session.add(UserSubscription(user_id=user_id, source_id=source.id, is_enabled=True))
+    await db_session.commit()
+
+    resp = await client.post(
+        "/internal/jobs/cleanup",
+        headers={"X-Cron-Secret": get_settings().cron_secret},
+    )
+    assert resp.status_code == 200
+
+    await db_session.refresh(source)
+    assert source.subscriber_count == 1
+
+
+async def test_sync_preserves_bookmarked_articles_from_disabled_feed(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_jwks,
+) -> None:
+    """Initial sync must return bookmarked articles even when their feed is disabled."""
+    await seed_catalog(db_session)
+    user_id = str(uuid4())
+    headers = {"Authorization": f"Bearer {mock_jwks(user_id=user_id)}"}
+    assert (await client.get("/api/v1/me", headers=headers)).status_code == 200
+
+    src, art = await _make_source_and_article(
+        db_session,
+        url="https://ex.com/disabled-bm-1",
+        title="Old Bookmarked Story",
+        published_offset_days=30,
+        summary_status="completed",
+    )
+    art.updated_at = utc_now() - timedelta(days=30)
+    db_session.add(
+        ArticleSummary(
+            article_id=art.id,
+            category_topic_id="engineering",
+            bullet_summary=["Keep forever"],
+            significance="Bookmarked across devices.",
+            model_used="fast-model",
+        )
+    )
+    db_session.add(UserSubscription(user_id=user_id, source_id=src.id, is_enabled=False))
+    db_session.add(UserArticleState(user_id=user_id, article_id=art.id, is_bookmarked=True))
+    await db_session.commit()
+
+    sync_resp = await client.get("/api/v1/sync", headers=headers)
+    assert sync_resp.status_code == 200
+    data = sync_resp.json()
+    assert [a["id"] for a in data["articles"]] == [str(art.id)]
+    assert [s["article_id"] for s in data["article_states"]] == [str(art.id)]
+
+
+async def test_articles_list_filters_topic_source_unread_and_search(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_jwks,
+) -> None:
+    await seed_catalog(db_session)
+    user_id = str(uuid4())
+    headers = {"Authorization": f"Bearer {mock_jwks(user_id=user_id)}"}
+    assert (await client.get("/api/v1/me", headers=headers)).status_code == 200
+
+    src1, art1 = await _make_source_and_article(
+        db_session,
+        url="https://ex.com/filter-1",
+        title="Kubernetes Scheduler Deep Dive",
+        summary_status="completed",
+    )
+    src2, art2 = await _make_source_and_article(
+        db_session,
+        url="https://ex.com/filter-2",
+        title="CRISPR Gene Therapy Breakthrough",
+        summary_status="completed",
+    )
+    db_session.add(
+        ArticleSummary(
+            article_id=art1.id,
+            category_topic_id="engineering",
+            bullet_summary=["Pod placement"],
+            significance="Reduces cluster scheduling latency.",
+            model_used="fast-model",
+        )
+    )
+    db_session.add(
+        ArticleSummary(
+            article_id=art2.id,
+            category_topic_id="science",
+            bullet_summary=["Clinical trial"],
+            significance="Promising gene editing results.",
+            model_used="fast-model",
+        )
+    )
+    db_session.add(UserSubscription(user_id=user_id, source_id=src1.id, is_enabled=True))
+    db_session.add(UserSubscription(user_id=user_id, source_id=src2.id, is_enabled=True))
+    db_session.add(UserArticleState(user_id=user_id, article_id=art1.id, is_read=True))
+    await db_session.commit()
+
+    r_topic = await client.get("/api/v1/articles?topic_id=science", headers=headers)
+    assert [i["id"] for i in r_topic.json()["items"]] == [str(art2.id)]
+
+    r_source = await client.get(f"/api/v1/articles?source_id={src1.id}", headers=headers)
+    assert [i["id"] for i in r_source.json()["items"]] == [str(art1.id)]
+
+    r_unread = await client.get("/api/v1/articles?unread_only=true", headers=headers)
+    assert [i["id"] for i in r_unread.json()["items"]] == [str(art2.id)]
+
+    r_search = await client.get("/api/v1/articles?q=Kubernetes", headers=headers)
+    assert [i["id"] for i in r_search.json()["items"]] == [str(art1.id)]
+
+
+async def test_ai_summarizer_aborts_on_auth_error_and_releases_claims(
+    db_session: AsyncSession,
+) -> None:
+    from openai import AuthenticationError
+
+    await seed_catalog(db_session)
+    src, art1 = await _make_source_and_article(db_session, url="https://ex.com/auth1", title="A1")
+    _, art2 = await _make_source_and_article(
+        db_session, source=src, url="https://ex.com/auth2", title="A2"
+    )
+    await db_session.commit()
+
+    req = httpx.Request("POST", "https://ai.example/v1/chat/completions")
+    auth_err = AuthenticationError(
+        "invalid key", response=httpx.Response(401, request=req), body=None
+    )
+    fake_ai = _FakeAsyncOpenAI([auth_err])
+
+    res = await run_ai_summarization_batch(db_session, ai_client=fake_ai, pacing_seconds=0.0)
+    assert res.status == "failed"
+    assert fake_ai.completions.calls == 1
+
+    await db_session.refresh(art1)
+    await db_session.refresh(art2)
+    assert art1.summary_status == "pending"
+    assert art2.summary_status == "pending"

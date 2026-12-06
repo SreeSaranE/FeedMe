@@ -202,3 +202,45 @@ def test_get_client_ip_ignores_spoofed_leftmost_forwarded_for() -> None:
         ]
     )
     assert get_client_ip(req_render) == "203.0.113.42"
+
+
+def test_secret_redaction_scrubs_database_password() -> None:
+    raw = "Connect failed: postgresql+asyncpg://postgres:SuperSecret99@db.supabase.co:5432/postgres"
+    redacted = redact_secrets(raw)
+    assert "SuperSecret99" not in redacted
+    assert "postgresql+asyncpg://postgres:[REDACTED]@db.supabase.co:5432/postgres" in redacted
+
+
+def test_rate_limiter_enforces_hard_max_keys_cap() -> None:
+    limiter = SlidingWindowRateLimiter(max_requests=5, window_seconds=60.0, max_keys=3)
+    for idx in range(10):
+        limiter.check(f"key-{idx}", now=100.0)
+    assert len(limiter._buckets) == 3
+
+
+def test_production_disables_openapi_docs_and_rejects_wildcard_cors(monkeypatch) -> None:
+    with pytest.raises(ValidationError, match="FRONTEND_ORIGINS"):
+        Settings(
+            _env_file=None,
+            environment="production",
+            supabase_url="https://demo.supabase.co",
+            supabase_service_role_key="prod-service-role",
+            ai_api_key="prod-ai-key",
+            cron_secret="prod-cron-secret",
+            frontend_origins="*",
+        )
+
+    prod_settings = Settings(
+        _env_file=None,
+        environment="production",
+        supabase_url="https://demo.supabase.co",
+        supabase_service_role_key="prod-service-role",
+        ai_api_key="prod-ai-key",
+        cron_secret="prod-cron-secret",
+        frontend_origins="https://app.feedme.dev",
+    )
+    monkeypatch.setattr("app.main.get_settings", lambda: prod_settings)
+    prod_app = create_app()
+    assert prod_app.docs_url is None
+    assert prod_app.redoc_url is None
+    assert prod_app.openapi_url is None

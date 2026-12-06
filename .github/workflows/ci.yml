@@ -25,6 +25,45 @@ jobs:
       - name: Run pytest suite
         run: pytest -v
 
+  backend-postgres:
+    name: Backend Migrations & Seed (PostgreSQL 16)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: feedme
+          POSTGRES_PASSWORD: feedme
+          POSTGRES_DB: feedme
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL: postgresql+asyncpg://feedme:feedme@localhost:5432/feedme
+      DATABASE_SSL: "false"
+      DATABASE_POOLER: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: pip install --upgrade pip && pip install -e "."
+      - name: Test Alembic upgrade/downgrade/upgrade roundtrip
+        run: |
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
+      - name: Verify catalog seed on PostgreSQL
+        run: python -m app.db.seed
+
   mobile:
     name: Mobile (typecheck + lint + secret check)
     runs-on: ubuntu-latest

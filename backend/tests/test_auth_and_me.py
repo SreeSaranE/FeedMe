@@ -1,10 +1,6 @@
-import time
-from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
-import jwt
-import pytest
 import respx
 from cryptography.hazmat.primitives.asymmetric import rsa
 from httpx import AsyncClient
@@ -14,55 +10,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import auth as auth_module
 from app.core.config import get_settings
 from app.db.models import UserProfile
-
-
-@pytest.fixture(scope="module")
-def rsa_keypair():
-    """Generate a throwaway RSA keypair for signing test Supabase JWTs."""
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    public_key = private_key.public_key()
-    return private_key, public_key
-
-
-@pytest.fixture
-def mock_jwks(monkeypatch, rsa_keypair):
-    """Patch PyJWKClient lookup to return the test public key offline."""
-    private_key, public_key = rsa_keypair
-
-    class _FakeJWKClient:
-        def get_signing_key_from_jwt(self, _token: str):
-            return SimpleNamespace(key=public_key)
-
-    monkeypatch.setattr(auth_module, "_get_jwk_client", lambda _url: _FakeJWKClient())
-
-    def _mint_token(
-        *,
-        user_id: str | None = None,
-        email: str = "dev@example.com",
-        display_name: str | None = "Alex Dev",
-        avatar_url: str | None = "https://example.com/avatar.png",
-        exp_offset_seconds: int = 3600,
-        audience: str = "authenticated",
-        issuer: str | None = None,
-        signing_key=None,
-    ) -> str:
-        settings = get_settings()
-        now = int(time.time())
-        payload = {
-            "sub": user_id or str(uuid4()),
-            "email": email,
-            "aud": audience,
-            "iss": issuer or f"{settings.supabase_url}/auth/v1",
-            "iat": now,
-            "exp": now + exp_offset_seconds,
-            "user_metadata": {
-                **({"full_name": display_name} if display_name is not None else {}),
-                **({"avatar_url": avatar_url} if avatar_url is not None else {}),
-            },
-        }
-        return jwt.encode(payload, signing_key or private_key, algorithm="RS256")
-
-    return _mint_token
 
 
 async def test_me_requires_bearer_token(client: AsyncClient) -> None:
@@ -257,3 +204,92 @@ async def test_delete_me_cleans_up_orphaned_source_articles(
         await db_session.execute(select(Article).where(Article.id == art.id))
     ).scalar_one_or_none()
     assert remaining_art is None
+
+
+async def test_delete_me_releases_db_transaction_before_supabase_call(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_jwks,
+    monkeypatch,
+) -> None:
+    """Ensure delete_me holds no DB transaction/locks during Supabase Admin API deletion."""
+    from sqlalchemy import delete as sa_delete
+
+    from app.api.v1 import me as me_module
+    from app.core.url_safety import canonicalize_url, hash_url
+    from app.db.base import utc_now
+    from app.db.models import Article, RssSource, UserSubscription
+
+    user_id = str(uuid4())
+    headers = {"Authorization": f"Bearer {mock_jwks(user_id=user_id)}"}
+    assert (await client.get("/api/v1/me", headers=headers)).status_code == 200
+
+    src_url = canonicalize_url("https://cascade-check.example.com/rss")
+    source = RssSource(
+        canonical_url=src_url,
+        url_hash=hash_url(src_url),
+        title="Cascade Feed",
+        subscriber_count=1,
+    )
+    db_session.add(source)
+    await db_session.flush()
+    db_session.add(UserSubscription(user_id=user_id, source_id=source.id, is_enabled=True))
+
+    art_url = canonicalize_url("https://cascade-check.example.com/1")
+    art = Article(
+        source_id=source.id,
+        canonical_url=art_url,
+        url_hash=hash_url(art_url),
+        title="Cascade Article",
+        published_at=utc_now(),
+        summary_status="completed",
+    )
+    db_session.add(art)
+    await db_session.commit()
+
+    observed_in_tx: list[bool] = []
+
+    async def _fake_supabase_delete(uid: str) -> None:
+        observed_in_tx.append(db_session.in_transaction())
+        # Simulate Supabase auth.users ON DELETE CASCADE removing user_profiles directly
+        await db_session.execute(sa_delete(UserProfile).where(UserProfile.id == uid))
+        await db_session.commit()
+
+    monkeypatch.setattr(me_module, "delete_supabase_auth_user", _fake_supabase_delete)
+
+    resp = await client.delete("/api/v1/me", headers=headers)
+    assert resp.status_code == 200
+    assert observed_in_tx == [False]
+
+    await db_session.refresh(source)
+    assert source.subscriber_count == 0
+    remaining_art = (
+        await db_session.execute(select(Article).where(Article.id == art.id))
+    ).scalar_one_or_none()
+    assert remaining_art is None
+
+
+async def test_jwks_connection_error_returns_503_not_401(
+    client: AsyncClient,
+    monkeypatch,
+) -> None:
+    from jwt import PyJWKClientConnectionError
+
+    class _DownJWKClient:
+        def get_signing_key_from_jwt(self, _token: str):
+            raise PyJWKClientConnectionError("Connection timed out")
+
+    monkeypatch.setattr(auth_module, "_get_jwk_client", lambda _url: _DownJWKClient())
+    resp = await client.get("/api/v1/me", headers={"Authorization": "Bearer any.jwt.token"})
+    assert resp.status_code == 503
+    assert resp.json()["error"]["code"] == "AUTH_PROVIDER_UNAVAILABLE"
+
+
+async def test_me_rejects_non_uuid_subject_claim(
+    client: AsyncClient,
+    mock_jwks,
+) -> None:
+    bad_sub_token = mock_jwks(user_id="not-a-valid-uuid")
+    resp = await client.get("/api/v1/me", headers={"Authorization": f"Bearer {bad_sub_token}"})
+    assert resp.status_code == 401
+    assert resp.json()["error"]["code"] == "UNAUTHORIZED"

@@ -9,6 +9,8 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-feedme}:${POSTGRES_PASSWORD:-feedme}@postgres:5432/${POSTGRES_DB:-feedme}
+      DATABASE_SSL: "false"
+      DATABASE_POOLER: "false"
     ports:
       - "${API_PORT:-8000}:8000"
     depends_on:

@@ -4,16 +4,16 @@ import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
 
 import { Article } from '../types';
-import { radius, spacing, type, useTheme } from '../theme';
+import { type Colors, radius, spacing, type } from '../theme';
 import { formatRelativeDate } from '../utils/date';
 
 interface ArticleCardProps {
   article: Article;
+  colors: Colors;
   onPress: (id: string) => void;
 }
 
-const ArticleCardBase: React.FC<ArticleCardProps> = ({ article, onPress }) => {
-  const { colors } = useTheme();
+const ArticleCardBase: React.FC<ArticleCardProps> = ({ article, colors, onPress }) => {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
 
   const showImage = Boolean(article.image_url && failedUrl !== article.image_url);
@@ -67,9 +67,9 @@ const ArticleCardBase: React.FC<ArticleCardProps> = ({ article, onPress }) => {
       {showImage && imageSource ? (
         <Image
           source={imageSource}
+          recyclingKey={article.id}
           style={[styles.thumbnail, { backgroundColor: colors.surface }]}
           contentFit="cover"
-          transition={100}
           cachePolicy="memory-disk"
           onError={() => setFailedUrl(article.image_url ?? null)}
         />

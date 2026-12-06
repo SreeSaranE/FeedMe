@@ -213,8 +213,8 @@ export function useStaggeredPageTransition<T>({
 
         const anim = Animated.stagger(staggerMs, animations);
         activeAnimRef.current = anim;
-        anim.start(({ finished }) => {
-          if (!finished || transitionIdRef.current !== transitionId) return;
+        anim.start(() => {
+          if (transitionIdRef.current !== transitionId) return;
           activeAnimRef.current = null;
           for (const v of slotValues) {
             v.setValue(1);
@@ -270,8 +270,8 @@ export function useStaggeredPageTransition<T>({
 
     const anim = Animated.stagger(staggerMs, animations);
     activeAnimRef.current = anim;
-    anim.start(({ finished }) => {
-      if (!finished || transitionIdRef.current !== transitionId) return;
+    anim.start(() => {
+      if (transitionIdRef.current !== transitionId) return;
       activeAnimRef.current = null;
 
       if (latestIsLoadingRef.current) {
@@ -416,6 +416,7 @@ interface StaggeredTransitionItemProps {
 }
 
 const HIDDEN_STYLE = { opacity: 0 } as const;
+const VISIBLE_STYLE = { opacity: 1, transform: [{ translateX: 0 }] } as const;
 
 /**
  * Wraps an individual list item (or EmptyState at index 0) to apply the
@@ -423,6 +424,8 @@ const HIDDEN_STYLE = { opacity: 0 } as const;
  *
  * Always renders a single `Animated.View` wrapper across all phases so React
  * never unmounts/remounts child cards or images when a transition settles to `idle`.
+ * Explicitly resets `opacity: 1` and `translateX: 0` when idle so native-driver
+ * properties never linger on Android views after a transition or list scroll.
  */
 export const StaggeredTransitionItem: React.FC<StaggeredTransitionItemProps> = ({
   index,
@@ -440,8 +443,10 @@ export const StaggeredTransitionItem: React.FC<StaggeredTransitionItemProps> = (
   } = controller;
 
   let animatedStyle:
-    | undefined
-    | { opacity: number | Animated.Value; transform?: { translateX: Animated.AnimatedInterpolation<number> }[] };
+    | typeof VISIBLE_STYLE
+    | typeof HIDDEN_STYLE
+    | { opacity: Animated.Value; transform: { translateX: Animated.AnimatedInterpolation<number> }[] } =
+    VISIBLE_STYLE;
 
   if (enabled && phase !== 'idle') {
     if (phase === 'waiting') {
@@ -449,7 +454,7 @@ export const StaggeredTransitionItem: React.FC<StaggeredTransitionItemProps> = (
     } else {
       const slot = index - anchorIndex;
       if (slot < 0 || slot >= limit) {
-        animatedStyle = phase === 'entering' ? undefined : HIDDEN_STYLE;
+        animatedStyle = phase === 'entering' ? VISIBLE_STYLE : HIDDEN_STYLE;
       } else {
         const opacity = slotValues[slot];
         const translateX = phase === 'exiting' ? exitTranslates[slot] : enterTranslates[slot];

@@ -3,11 +3,11 @@ from urllib.parse import quote, urlparse
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.articles import decode_cursor, encode_cursor
 from app.core.auth import AuthenticatedUser, get_current_user
+from app.core.pagination import decode_cursor, encode_cursor
 from app.core.rate_limit import SlidingWindowRateLimiter
 from app.core.url_safety import sanitize_http_url
 from app.db.base import utc_now
@@ -143,38 +143,59 @@ async def incremental_sync(
             sub_stmt = sub_stmt.where(UserSubscription.deleted_at.is_(None))
         sub_rows = list((await db.execute(sub_stmt)).all())
 
-    # 2. Summarized articles for user's active enabled subscriptions (keyset paginated)
-    # For newly added or re-enabled subscriptions (UserSubscription.updated_at >= since),
-    # deliver their existing summarized articles from the lookback window immediately.
+    # 2. Summarized articles for user's active enabled subscriptions OR bookmarked articles
+    # (so bookmarks from disabled/unsubscribed feeds or older than 14d are preserved on sync).
     lookback_cutoff = server_time - timedelta(days=INITIAL_SYNC_LOOKBACK_DAYS)
     if since_utc is not None:
-        article_window = or_(
-            Article.updated_at >= since_utc,
-            and_(
-                UserSubscription.updated_at >= since_utc,
-                Article.updated_at >= lookback_cutoff,
+        sub_article_window = and_(
+            UserSubscription.id.is_not(None),
+            UserSubscription.is_enabled.is_(True),
+            or_(
+                Article.updated_at >= since_utc,
+                and_(
+                    UserSubscription.updated_at >= since_utc,
+                    Article.updated_at >= lookback_cutoff,
+                ),
+            ),
+        )
+        bookmark_article_window = and_(
+            UserArticleState.is_bookmarked.is_(True),
+            or_(
+                Article.updated_at >= since_utc,
+                UserArticleState.updated_at >= since_utc,
             ),
         )
     else:
-        article_window = Article.updated_at >= lookback_cutoff
+        sub_article_window = and_(
+            UserSubscription.id.is_not(None),
+            UserSubscription.is_enabled.is_(True),
+            Article.updated_at >= lookback_cutoff,
+        )
+        bookmark_article_window = UserArticleState.is_bookmarked.is_(True)
 
     art_stmt = (
         select(Article, ArticleSummary, RssSource, UserSubscription)
         .join(ArticleSummary, ArticleSummary.article_id == Article.id)
         .join(RssSource, RssSource.id == Article.source_id)
-        .join(
+        .outerjoin(
             UserSubscription,
             and_(
                 UserSubscription.source_id == Article.source_id,
                 UserSubscription.user_id == current_user.id,
                 UserSubscription.deleted_at.is_(None),
-                UserSubscription.is_enabled.is_(True),
+            ),
+        )
+        .outerjoin(
+            UserArticleState,
+            and_(
+                UserArticleState.article_id == Article.id,
+                UserArticleState.user_id == current_user.id,
             ),
         )
         .where(
             Article.summary_status == "completed",
             ArticleSummary.is_substantive.is_(True),
-            article_window,
+            or_(sub_article_window, bookmark_article_window),
         )
     )
 
@@ -205,54 +226,60 @@ async def incremental_sync(
             state_stmt = state_stmt.where(UserArticleState.updated_at >= since_utc)
         state_rows = list((await db.execute(state_stmt)).scalars().all())
 
-    # 4. Lightweight processing telemetry for user's active enabled feeds
-    active_source_ids = list(
-        (
-            await db.execute(
-                select(UserSubscription.source_id).where(
-                    UserSubscription.user_id == current_user.id,
-                    UserSubscription.deleted_at.is_(None),
-                    UserSubscription.is_enabled.is_(True),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    queued_feeds = coordinator.active_count_for(active_source_ids)
+    # 4. Lightweight processing telemetry (omit on cursor continuation pages)
+    queued_feeds = 0
     pending_articles = 0
     active_processing_articles = 0
-    if active_source_ids:
-        stale_cutoff = server_time - timedelta(minutes=STALE_PROCESSING_MINUTES)
-        pending_articles = int(
-            (
+    if cursor is None:
+        if since_utc is None:
+            active_source_ids = [
+                sub.source_id for sub, _ in sub_rows if sub.deleted_at is None and sub.is_enabled
+            ]
+        else:
+            active_source_ids = list(
+                (
+                    await db.execute(
+                        select(UserSubscription.source_id).where(
+                            UserSubscription.user_id == current_user.id,
+                            UserSubscription.deleted_at.is_(None),
+                            UserSubscription.is_enabled.is_(True),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        queued_feeds = coordinator.active_count_for(active_source_ids)
+        if active_source_ids:
+            stale_cutoff = server_time - timedelta(minutes=STALE_PROCESSING_MINUTES)
+            is_active_proc = and_(
+                Article.summary_status == "processing",
+                Article.updated_at > stale_cutoff,
+            )
+            counts_row = (
                 await db.execute(
-                    select(func.count(Article.id)).where(
+                    select(
+                        func.count(Article.id).label("pending_total"),
+                        func.coalesce(
+                            func.sum(case((is_active_proc, 1), else_=0)), 0
+                        ).label("active_proc"),
+                    ).where(
                         Article.source_id.in_(active_source_ids),
                         or_(
-                            (Article.summary_status == "pending")
-                            & or_(
-                                Article.next_retry_at.is_(None),
-                                Article.next_retry_at <= server_time,
+                            and_(
+                                Article.summary_status == "pending",
+                                or_(
+                                    Article.next_retry_at.is_(None),
+                                    Article.next_retry_at <= server_time,
+                                ),
                             ),
-                            (Article.summary_status == "processing")
-                            & (Article.updated_at > stale_cutoff),
+                            is_active_proc,
                         ),
                     )
                 )
-            ).scalar_one()
-        )
-        active_processing_articles = int(
-            (
-                await db.execute(
-                    select(func.count(Article.id)).where(
-                        Article.source_id.in_(active_source_ids),
-                        Article.summary_status == "processing",
-                        Article.updated_at > stale_cutoff,
-                    )
-                )
-            ).scalar_one()
-        )
+            ).one()
+            pending_articles = int(counts_row.pending_total or 0)
+            active_processing_articles = int(counts_row.active_proc or 0)
 
     is_processing = queued_feeds > 0 or active_processing_articles > 0
 
@@ -279,7 +306,7 @@ async def incremental_sync(
             SyncArticleItem(
                 id=str(art.id),
                 source_id=str(art.source_id),
-                source_name=sub.custom_name or src.title,
+                source_name=(sub.custom_name if sub else None) or src.title,
                 title=art.title,
                 canonical_url=art.canonical_url,
                 published_at=art.published_at,

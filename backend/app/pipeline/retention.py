@@ -1,11 +1,11 @@
 from dataclasses import dataclass
 from datetime import timedelta
 
-from sqlalchemy import delete, exists, select
+from sqlalchemy import delete, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.base import utc_now
-from app.db.models import Article, ProcessingJob, UserArticleState
+from app.db.models import Article, ProcessingJob, RssSource, UserArticleState, UserSubscription
 
 ARTICLE_RETENTION_DAYS = 45
 JOB_LOG_RETENTION_DAYS = 14
@@ -59,6 +59,24 @@ async def run_retention_cleanup(
         )
     )
     jobs_deleted = int(job_result.rowcount or 0)
+
+    # Reconcile any drifted RssSource.subscriber_count values against active subscriptions
+    actual_counts = (
+        select(func.count(UserSubscription.id))
+        .where(
+            UserSubscription.source_id == RssSource.id,
+            UserSubscription.deleted_at.is_(None),
+            UserSubscription.is_enabled.is_(True),
+        )
+        .correlate(RssSource)
+        .scalar_subquery()
+    )
+    await db.execute(
+        update(RssSource)
+        .where(RssSource.subscriber_count != actual_counts)
+        .values(subscriber_count=actual_counts, updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
 
     job.status = "completed"
     job.finished_at = utc_now()

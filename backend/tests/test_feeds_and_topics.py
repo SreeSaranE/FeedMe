@@ -536,3 +536,150 @@ async def test_catalog_search_escapes_ilike_wildcards(
     resp = await client.get("/api/v1/feeds/catalog", params={"q": "%"}, headers=headers)
     assert resp.status_code == 200
     assert resp.json() == []
+
+
+async def test_subscribe_catalog_rejects_non_curated_custom_source(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_jwks,
+) -> None:
+    headers = {"Authorization": f"Bearer {mock_jwks(user_id=str(uuid4()))}"}
+    u = canonicalize_url("https://private-custom.example.org/secret-token-feed.xml")
+    custom_src = RssSource(
+        canonical_url=u,
+        url_hash=hash_url(u),
+        title="Private Custom Feed",
+        is_curated=False,
+        subscriber_count=1,
+    )
+    db_session.add(custom_src)
+    await db_session.commit()
+
+    resp = await client.post(
+        "/api/v1/subscriptions",
+        headers=headers,
+        json={"source_id": str(custom_src.id)},
+    )
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "NOT_FOUND"
+
+
+def test_url_safety_fails_closed_on_dns_gaierror(monkeypatch) -> None:
+    import socket
+
+    def _boom(*_args, **_kwargs):
+        raise socket.gaierror("Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _boom)
+    with pytest.raises(ValueError, match="could not be resolved"):
+        validate_external_url("https://unresolvable.example.invalid/rss.xml", check_dns=True)
+
+
+async def test_safe_network_backend_blocks_dns_rebinding_to_private_ip(monkeypatch) -> None:
+    import socket
+
+    import httpcore
+
+    from app.core.url_safety import _SafeAsyncNetworkBackend
+
+    def _rebind_to_loopback(*_args, **_kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _rebind_to_loopback)
+    backend = _SafeAsyncNetworkBackend()
+    with pytest.raises(httpcore.ConnectError, match="disallowed internal IP"):
+        await backend.connect_tcp("rebind.example.com", 80)
+
+
+def test_build_engine_enables_pool_pre_ping_for_postgres() -> None:
+    from app.db.session import build_engine
+
+    pg_engine = build_engine("postgresql+asyncpg://user:pass@localhost:5432/feedme")
+    try:
+        assert pg_engine.pool._pre_ping is True
+    finally:
+        pg_engine.sync_engine.dispose()
+
+
+def test_coordinator_enforces_per_source_ondemand_cooldown() -> None:
+    from app.pipeline.coordinator import FeedPipelineCoordinator
+
+    coord = FeedPipelineCoordinator(auto_start=False)
+    sid = str(uuid4())
+
+    # Allowed twice within cooldown window
+    assert coord.enqueue_sources([sid]) == 1
+    coord._queued_or_active.discard(sid)
+    assert coord.enqueue_sources([sid]) == 1
+    coord._queued_or_active.discard(sid)
+    # 3rd rapid re-enqueue is suppressed by per-source cooldown
+    assert coord.enqueue_sources([sid]) == 0
+
+
+async def test_opml_import_rejects_dtd_and_skips_network_for_known_sources(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_jwks,
+) -> None:
+    await seed_catalog(db_session)
+    headers = {"Authorization": f"Bearer {mock_jwks(user_id=str(uuid4()))}"}
+
+    dtd_opml = (
+        '<?xml version="1.0"?><!DOCTYPE opml [<!ENTITY x "boom">]>'
+        '<opml version="2.0"><body></body></opml>'
+    )
+    bad = await client.post(
+        "/api/v1/subscriptions/import-opml",
+        headers=headers,
+        json={"opml_xml": dtd_opml},
+    )
+    assert bad.status_code == 400
+    assert bad.json()["error"]["code"] == "INVALID_OPML"
+
+    # Importing a curated feed already in DB succeeds without any outbound HTTP mock
+    curated = (
+        await db_session.execute(select(RssSource).where(RssSource.is_curated.is_(True)).limit(1))
+    ).scalar_one()
+    known_opml = (
+        '<?xml version="1.0" encoding="UTF-8"?><opml version="2.0"><body>'
+        f'<outline type="rss" text="Known" xmlUrl="{curated.canonical_url}" />'
+        "</body></opml>"
+    )
+    ok = await client.post(
+        "/api/v1/subscriptions/import-opml",
+        headers=headers,
+        json={"opml_xml": known_opml},
+    )
+    assert ok.status_code == 200
+    assert ok.json() == {"added": 1, "skipped": 0, "invalid": []}
+
+
+async def test_subscription_patch_and_delete_block_cross_user_access(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_jwks,
+) -> None:
+    await seed_catalog(db_session)
+    u1_headers = {"Authorization": f"Bearer {mock_jwks(user_id=str(uuid4()))}"}
+    u2_headers = {"Authorization": f"Bearer {mock_jwks(user_id=str(uuid4()))}"}
+
+    curated = (
+        await db_session.execute(select(RssSource).where(RssSource.is_curated.is_(True)).limit(1))
+    ).scalar_one()
+    sub = await client.post(
+        "/api/v1/subscriptions",
+        headers=u1_headers,
+        json={"source_id": str(curated.id)},
+    )
+    assert sub.status_code == 201
+    sub_id = sub.json()["subscription_id"]
+
+    # User 2 cannot patch or delete User 1's subscription
+    p = await client.patch(
+        f"/api/v1/subscriptions/{sub_id}",
+        headers=u2_headers,
+        json={"is_enabled": False},
+    )
+    assert p.status_code == 404
+    d = await client.delete(f"/api/v1/subscriptions/{sub_id}", headers=u2_headers)
+    assert d.status_code == 404

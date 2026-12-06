@@ -29,6 +29,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     configure_logging(settings.log_level)
     logger.info("Starting %s in %s mode", settings.app_name, settings.environment)
+    if settings.is_production and any("localhost" in o for o in settings.cors_origins_list):
+        logger.warning(
+            "FRONTEND_ORIGINS contains localhost in production: %s",
+            settings.cors_origins_list,
+        )
     try:
         yield
     finally:
@@ -44,6 +49,9 @@ def create_app() -> FastAPI:
         title=settings.app_name,
         version="0.1.0",
         lifespan=lifespan,
+        docs_url=None if settings.is_production else "/docs",
+        redoc_url=None if settings.is_production else "/redoc",
+        openapi_url=None if settings.is_production else "/openapi.json",
     )
 
     register_exception_handlers(app)

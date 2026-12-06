@@ -326,3 +326,28 @@ async def test_persist_failure_on_one_feed_does_not_expire_remaining_feeds_or_jo
     assert len(jobs) == 1
     assert jobs[0].status == "partial"
     assert jobs[0].finished_at is not None
+
+
+async def test_parser_drops_non_http_entry_links() -> None:
+    from app.pipeline.parser import parse_feed_entries
+
+    rss = _build_rss(
+        [
+            ("bad-js", "XSS Link", "javascript:alert(1)", "Body"),
+            ("bad-file", "Local File", "file:///etc/passwd", "Body"),
+            ("good-1", "Safe Post", "https://safe.example.com/post-1", "Body"),
+        ]
+    )
+    entries = await parse_feed_entries(rss, "https://safe.example.com/rss.xml")
+    assert [e.external_guid for e in entries] == ["good-1"]
+    assert entries[0].url == "https://safe.example.com/post-1"
+
+
+async def test_cron_pipeline_lock_skips_overlapping_trigger(client: AsyncClient) -> None:
+    from app.api import internal as internal_module
+
+    cron_headers = {"X-Cron-Secret": get_settings().cron_secret}
+    async with internal_module._CRON_PIPELINE_LOCK:
+        resp = await client.post("/internal/jobs/process-feeds?wait=true", headers=cron_headers)
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "skipped", "reason": "already_running"}

@@ -2,54 +2,80 @@ name: Scheduled RSS & Retention Pipeline
 
 on:
   schedule:
-    # Poll due feeds and summarize pending articles every 30 minutes
-    - cron: "*/30 * * * *"
-    # Weekly retention cleanup every Sunday at 03:00 UTC
-    - cron: "0 3 * * 0"
+    # Poll due feeds and summarize pending articles every 4 hours at off-peak :17
+    # UTC: 00:17, 04:17, 08:17, 12:17, 16:17, 20:17
+    # IST: 05:47, 09:47, 13:47, 17:47, 21:47, 01:47
+    - cron: "17 */4 * * *"
+    # Weekly retention cleanup every Sunday at 21:43 UTC (Monday 03:13 IST)
+    - cron: "43 21 * * 0"
   workflow_dispatch:
     inputs:
-      run_cleanup:
-        description: "Run weekly retention cleanup instead of feed polling"
-        required: false
-        default: "false"
+      job:
+        description: "Job to run manually"
+        required: true
+        type: choice
+        default: "process-feeds"
+        options:
+          - process-feeds
+          - cleanup
 
 jobs:
   process-feeds:
-    if: github.event.schedule != '0 3 * * 0' && github.event.inputs.run_cleanup != 'true'
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '17 */4 * * *') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.job == 'process-feeds')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: cron-process-feeds
+      cancel-in-progress: false
     steps:
       - name: Wake Render web service
         env:
           BACKEND_URL: ${{ secrets.BACKEND_URL }}
         run: |
-          curl --fail --silent --show-error --max-time 65 --retry 1 --retry-delay 5 \
+          curl --fail --silent --show-error \
+            --max-time 65 --retry 2 --retry-delay 10 --retry-all-errors \
             "${BACKEND_URL}/health"
+          echo ""
 
       - name: Trigger bounded RSS & AI pipeline batch
         env:
           BACKEND_URL: ${{ secrets.BACKEND_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
-          curl --fail --silent --show-error --max-time 30 \
-            -X POST "${BACKEND_URL}/internal/jobs/process-feeds" \
+          curl --fail --silent --show-error \
+            --max-time 240 --retry 1 --retry-delay 5 --retry-all-errors \
+            -X POST "${BACKEND_URL}/internal/jobs/process-feeds?wait=true&summarize=true" \
             -H "X-Cron-Secret: ${CRON_SECRET}"
+          echo ""
 
   retention-cleanup:
-    if: github.event.schedule == '0 3 * * 0' || github.event.inputs.run_cleanup == 'true'
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '43 21 * * 0') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.job == 'cleanup')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: cron-retention-cleanup
+      cancel-in-progress: false
     steps:
       - name: Wake Render web service
         env:
           BACKEND_URL: ${{ secrets.BACKEND_URL }}
         run: |
-          curl --fail --silent --show-error --max-time 65 --retry 1 --retry-delay 5 \
+          curl --fail --silent --show-error \
+            --max-time 65 --retry 2 --retry-delay 10 --retry-all-errors \
             "${BACKEND_URL}/health"
+          echo ""
 
       - name: Trigger weekly retention cleanup
         env:
           BACKEND_URL: ${{ secrets.BACKEND_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
-          curl --fail --silent --show-error --max-time 60 \
+          curl --fail --silent --show-error \
+            --max-time 60 --retry 1 --retry-delay 5 --retry-all-errors \
             -X POST "${BACKEND_URL}/internal/jobs/cleanup" \
             -H "X-Cron-Secret: ${CRON_SECRET}"
+          echo ""

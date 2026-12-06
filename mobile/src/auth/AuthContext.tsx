@@ -4,7 +4,7 @@ import type { Session, User } from '@supabase/supabase-js';
 import { useQueryClient } from '@tanstack/react-query';
 
 import { clearLocalDatabase, getSyncMeta, setSyncMeta } from '../db/database';
-import { apiClient } from '../sync/apiClient';
+import { apiClient, setUnauthorizedHandler } from '../sync/apiClient';
 import type { UserProfile } from '../types';
 import { supabase } from './supabase';
 
@@ -76,6 +76,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const authEventSeqRef = useRef(0);
   const ensureDbPromiseRef = useRef<Promise<void> | null>(null);
   const refreshProfilePromiseRef = useRef<Promise<UserProfile | null> | null>(null);
+  const unauthSignOutInFlightRef = useRef(false);
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -359,6 +360,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const deleteAccount = useCallback(async () => {
     await apiClient.deleteMe();
     await performSignOut(true);
+  }, [performSignOut]);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      if (unauthSignOutInFlightRef.current || !prevUserIdRef.current) return;
+      unauthSignOutInFlightRef.current = true;
+      void performSignOut(true).finally(() => {
+        unauthSignOutInFlightRef.current = false;
+      });
+    });
+    return () => {
+      setUnauthorizedHandler(null);
+    };
   }, [performSignOut]);
 
   const value = useMemo<AuthContextValue>(

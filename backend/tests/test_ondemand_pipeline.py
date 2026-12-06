@@ -34,7 +34,7 @@ class _FakeCompletions:
     async def create(self, **_kwargs):
         self.calls += 1
         item = self._responses.pop(0)
-        if isinstance(item, Exception):
+        if isinstance(item, BaseException):
             raise item
         return item
 
@@ -108,6 +108,7 @@ async def test_delta_sync_delivers_existing_articles_for_newly_subscribed_feed(
         url_hash=hash_url(src_url),
         title="Cached Feed",
         default_topic_id="engineering",
+        is_curated=True,
         last_polled_at=utc_now() - timedelta(minutes=5),
         next_poll_at=utc_now() + timedelta(minutes=55),
         subscriber_count=1,
@@ -617,3 +618,54 @@ async def test_paused_feed_not_reset_before_24h_cooldown(db_session: AsyncSessio
     queued_after = await identify_sources_needing_work(db_session, [str(source.id)])
     assert queued_after == [str(source.id)]
     assert source.status == "active"
+
+
+async def test_summarizer_cancellation_marks_job_failed_and_releases_claims(
+    db_session: AsyncSession,
+) -> None:
+    import asyncio
+
+    from app.db.models import ProcessingJob
+
+    await seed_catalog(db_session)
+    src_url = canonicalize_url("https://cancel-job.example.com/rss")
+    source = RssSource(
+        canonical_url=src_url,
+        url_hash=hash_url(src_url),
+        title="Cancel Feed",
+        default_topic_id="engineering",
+        subscriber_count=1,
+    )
+    db_session.add(source)
+    await db_session.flush()
+
+    art_url = canonicalize_url("https://cancel-job.example.com/1")
+    art = Article(
+        source_id=source.id,
+        canonical_url=art_url,
+        url_hash=hash_url(art_url),
+        title="Cancel Article",
+        published_at=utc_now(),
+        raw_excerpt="Detailed article body " * 20,
+        summary_status="pending",
+    )
+    db_session.add(art)
+    await db_session.commit()
+
+    fake_ai = _FakeAsyncOpenAI([asyncio.CancelledError()])
+    with pytest.raises(asyncio.CancelledError):
+        await run_ai_summarization_batch(
+            db_session,
+            ai_client=fake_ai,
+            source_ids=[str(source.id)],
+            pacing_seconds=0.0,
+        )
+
+    await db_session.refresh(art)
+    assert art.summary_status == "pending"
+
+    jobs = list((await db_session.execute(select(ProcessingJob))).scalars().all())
+    assert len(jobs) == 1
+    assert jobs[0].status == "failed"
+    assert jobs[0].finished_at is not None
+    assert "Cancelled" in (jobs[0].error_summary or "")

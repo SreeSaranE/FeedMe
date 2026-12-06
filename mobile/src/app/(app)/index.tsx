@@ -8,7 +8,6 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   PanResponder,
-  Platform,
   RefreshControl,
   StyleSheet,
   View,
@@ -37,7 +36,7 @@ import {
 } from '../../features/transitions/useStaggeredPageTransition';
 import { apiClient } from '../../sync/apiClient';
 import { useSync } from '../../sync/SyncProvider';
-import { spacing, useTheme } from '../../theme';
+import { type Colors, spacing, useTheme } from '../../theme';
 import type { Article } from '../../types';
 
 type SidebarView = 'home' | 'saved' | 'read';
@@ -47,23 +46,40 @@ const SEARCH_DEBOUNCE_MS = 180;
 const SIDEBAR_EDGE_PX = 36;
 const VIEWABILITY_CONFIG = { itemVisiblePercentThreshold: 10 };
 
+const keyExtractor = (item: Article) => item.id;
+
+function isArticleRowEqual(a: Article, b: Article): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.title === b.title &&
+    a.published_at === b.published_at &&
+    a.source_name === b.source_name &&
+    a.image_url === b.image_url &&
+    a.is_read === b.is_read &&
+    a.is_bookmarked === b.is_bookmarked
+  );
+}
+
 interface ArticleListRowProps {
   article: Article;
   index: number;
+  colors: Colors;
   onPress: (id: string) => void;
   controller: StaggeredTransitionController;
 }
 
 const ArticleListRow = React.memo<ArticleListRowProps>(
-  ({ article, index, onPress, controller }) => (
+  ({ article, index, colors, onPress, controller }) => (
     <StaggeredTransitionItem index={index} controller={controller}>
-      <ArticleCard article={article} onPress={onPress} />
+      <ArticleCard article={article} colors={colors} onPress={onPress} />
     </StaggeredTransitionItem>
   ),
   (prev, next) => {
     if (
-      prev.article !== next.article ||
+      !isArticleRowEqual(prev.article, next.article) ||
       prev.index !== next.index ||
+      prev.colors !== next.colors ||
       prev.onPress !== next.onPress
     ) {
       return false;
@@ -113,21 +129,24 @@ export default function FeedHomeScreen() {
   const ignoreScrollUntil = useRef(0);
   const isRevealed = useRef(true);
 
-  const setRevealed = (show: boolean) => {
-    if (isRevealed.current === show) return;
-    isRevealed.current = show;
-    Animated.timing(reveal, {
-      toValue: show ? 1 : 0,
-      duration: 200,
-      easing: Easing.out(Easing.cubic),
-      useNativeDriver: true,
-    }).start();
-  };
+  const setRevealed = useCallback(
+    (show: boolean) => {
+      if (isRevealed.current === show) return;
+      isRevealed.current = show;
+      Animated.timing(reveal, {
+        toValue: show ? 1 : 0,
+        duration: 200,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }).start();
+    },
+    [reveal]
+  );
 
-  const handleContentSizeChange = (_w: number, h: number) => {
+  const handleContentSizeChange = useCallback((_w: number, h: number) => {
     if (h < lastContentHeight.current) ignoreScrollUntil.current = Date.now() + 400;
     lastContentHeight.current = h;
-  };
+  }, []);
 
   const handleCollapsibleLayout = (e: LayoutChangeEvent) => {
     setCollapsibleHeight(e.nativeEvent.layout.height);
@@ -235,8 +254,7 @@ export default function FeedHomeScreen() {
       ignoreScrollUntil.current = Date.now() + 250;
       setRevealed(offset <= collapsibleHeight);
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [collapsibleHeight]
+    [collapsibleHeight, setRevealed]
   );
 
   const transition = useStaggeredPageTransition({
@@ -247,16 +265,29 @@ export default function FeedHomeScreen() {
     onRestoreScroll: handleRestoreScroll,
   });
 
-  const handleScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const y = e.nativeEvent.contentOffset.y;
-    transition.recordScrollOffset(y);
-    const dy = y - lastScrollY.current;
-    lastScrollY.current = y;
-    if (Date.now() < ignoreScrollUntil.current && y > 0) return;
-    if (y <= 0) setRevealed(true);
-    else if (dy > SCROLL_DELTA && y > collapsibleHeight) setRevealed(false);
-    else if (dy < -SCROLL_DELTA) setRevealed(true);
-  };
+  const recordScrollOffset = transition.recordScrollOffset;
+  const handleScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const y = e.nativeEvent.contentOffset.y;
+      recordScrollOffset(y);
+      const dy = y - lastScrollY.current;
+      lastScrollY.current = y;
+      if (Date.now() < ignoreScrollUntil.current && y > 0) return;
+      if (y <= 0) setRevealed(true);
+      else if (dy > SCROLL_DELTA && y > collapsibleHeight) setRevealed(false);
+      else if (dy < -SCROLL_DELTA) setRevealed(true);
+    },
+    [collapsibleHeight, recordScrollOffset, setRevealed]
+  );
+
+  const isEmptyList = transition.displayedItems.length === 0;
+  const listContentContainerStyle = useMemo(
+    () => [
+      isEmptyList ? styles.emptyContainer : styles.listContent,
+      { paddingTop: collapsibleHeight },
+    ],
+    [isEmptyList, collapsibleHeight]
+  );
 
   const handleOpenArticle = useCallback(
     (id: string) => {
@@ -270,11 +301,12 @@ export default function FeedHomeScreen() {
       <ArticleListRow
         article={item}
         index={index}
+        colors={colors}
         onPress={handleOpenArticle}
         controller={transition.controller}
       />
     ),
-    [handleOpenArticle, transition.controller]
+    [colors, handleOpenArticle, transition.controller]
   );
 
   const handlePullRefresh = useCallback(async () => {
@@ -435,22 +467,17 @@ export default function FeedHomeScreen() {
                 ref={listRef}
                 data={transition.displayedItems}
                 extraData={transition.controller}
-                keyExtractor={(item) => item.id}
-                contentContainerStyle={
-                  transition.displayedItems.length === 0
-                    ? [styles.emptyContainer, { paddingTop: collapsibleHeight }]
-                    : [styles.listContent, { paddingTop: collapsibleHeight }]
-                }
+                keyExtractor={keyExtractor}
+                contentContainerStyle={listContentContainerStyle}
                 showsVerticalScrollIndicator={false}
                 keyboardShouldPersistTaps="handled"
                 keyboardDismissMode="on-drag"
                 scrollEnabled={!transition.isTransitioning}
                 scrollEventThrottle={16}
                 initialNumToRender={10}
-                maxToRenderPerBatch={8}
-                updateCellsBatchingPeriod={50}
-                windowSize={7}
-                removeClippedSubviews={Platform.OS === 'android'}
+                maxToRenderPerBatch={10}
+                updateCellsBatchingPeriod={30}
+                windowSize={9}
                 onScroll={handleScroll}
                 onContentSizeChange={handleContentSizeChange}
                 viewabilityConfig={VIEWABILITY_CONFIG}

@@ -6,7 +6,7 @@ import { OnboardingProvider } from '../../features/onboarding/OnboardingContext'
 import { OnboardingTopBar } from '../../features/onboarding/OnboardingTopBar';
 
 export const unstable_settings = {
-  initialRouteName: 'welcome',
+  anchor: 'welcome',
 };
 
 export default function OnboardingLayout() {

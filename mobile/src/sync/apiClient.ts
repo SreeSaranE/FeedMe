@@ -2,7 +2,6 @@ import { supabase } from '../auth/supabase';
 import type {
   ApiErrorEnvelope,
   Article,
-  FeedSource,
   RefreshSyncResponse,
   SubscriptionItem,
   SyncResponse,
@@ -50,14 +49,32 @@ async function getAccessToken(): Promise<string | null> {
   return data.session?.access_token ?? null;
 }
 
-let inFlightRefresh: Promise<string | null> | null = null;
+interface RefreshResult {
+  token: string | null;
+  unrecoverable: boolean;
+}
 
-async function refreshAccessTokenOnce(): Promise<string | null> {
+let inFlightRefresh: Promise<RefreshResult> | null = null;
+let onUnauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorizedHandler = handler;
+}
+
+async function refreshAccessTokenOnce(): Promise<RefreshResult> {
   if (!inFlightRefresh) {
     inFlightRefresh = supabase.auth
       .refreshSession()
-      .then(({ data }) => data.session?.access_token ?? null)
-      .catch(() => null)
+      .then(({ data, error }) => {
+        const token = data.session?.access_token ?? null;
+        if (token) {
+          return { token, unrecoverable: false };
+        }
+        const status = typeof error?.status === 'number' ? error.status : 0;
+        const unrecoverable = status === 400 || status === 401 || status === 403;
+        return { token: null, unrecoverable };
+      })
+      .catch(() => ({ token: null, unrecoverable: false }))
       .finally(() => {
         inFlightRefresh = null;
       });
@@ -109,10 +126,17 @@ async function request<T>(path: string, options: RequestOptions = {}, retried = 
     clearTimeout(timer);
   }
 
-  if (response.status === 401 && !retried) {
-    const refreshedToken = await refreshAccessTokenOnce();
-    if (refreshedToken) {
-      return request<T>(path, options, true);
+  if (response.status === 401 && token) {
+    if (!retried) {
+      const { token: refreshedToken, unrecoverable } = await refreshAccessTokenOnce();
+      if (refreshedToken) {
+        return request<T>(path, options, true);
+      }
+      if (unrecoverable) {
+        onUnauthorizedHandler?.();
+      }
+    } else {
+      onUnauthorizedHandler?.();
     }
   }
 
@@ -126,6 +150,23 @@ async function request<T>(path: string, options: RequestOptions = {}, retried = 
         code = parsed.error.code || code;
         message = parsed.error.message || message;
         details = parsed.error.details;
+        if (
+          response.status === 429 &&
+          typeof details?.retry_after_seconds === 'number' &&
+          details.retry_after_seconds > 0
+        ) {
+          const secs = Math.ceil(details.retry_after_seconds);
+          message = `Too many requests. Please try again in ${secs}s.`;
+        } else if (
+          response.status === 422 &&
+          Array.isArray(details?.errors) &&
+          details.errors.length > 0
+        ) {
+          const first = details.errors[0] as { msg?: unknown } | undefined;
+          if (typeof first?.msg === 'string' && first.msg.trim()) {
+            message = first.msg.trim();
+          }
+        }
       }
     } catch {
       // Non-JSON error body
@@ -171,7 +212,8 @@ export const apiClient = {
     retention_days?: number;
   }) => request<UserProfile>('/api/v1/me', { method: 'PATCH', body: patch }),
 
-  deleteMe: () => request<{ status: string }>('/api/v1/me', { method: 'DELETE' }),
+  deleteMe: () =>
+    request<{ status: string }>('/api/v1/me', { method: 'DELETE', timeoutMs: 65_000 }),
 
   listTopics: () => request<TopicItem[]>('/api/v1/topics'),
 
@@ -187,27 +229,13 @@ export const apiClient = {
       }
     ),
 
-  listFeedCatalog: (params?: { topic_id?: string; q?: string }) => {
-    const qs = new URLSearchParams();
-    if (params?.topic_id) qs.set('topic_id', params.topic_id);
-    if (params?.q) qs.set('q', params.q);
-    const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request<FeedSource[]>(`/api/v1/feeds/catalog${suffix}`);
-  },
-
   listSubscriptions: () => request<SubscriptionItem[]>('/api/v1/subscriptions'),
-
-  subscribeCatalog: (sourceId: string) =>
-    request<SubscriptionItem>('/api/v1/subscriptions', {
-      method: 'POST',
-      body: { source_id: sourceId },
-    }),
 
   addCustomFeed: (url: string, customName?: string) =>
     request<SubscriptionItem>('/api/v1/feeds/custom', {
       method: 'POST',
       body: { url, custom_name: customName || undefined },
-      timeoutMs: 30_000,
+      timeoutMs: 65_000,
     }),
 
   updateSubscription: (

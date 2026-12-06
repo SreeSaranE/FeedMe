@@ -8,6 +8,8 @@ from openai import AsyncOpenAI
 from sqlalchemy import case, delete, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.rate_limit import SlidingWindowRateLimiter
+from app.core.url_safety import build_safe_http_client
 from app.db.base import utc_now
 from app.db.models import Article, RssSource, UserArticleState
 from app.db.session import AsyncSessionLocal
@@ -23,6 +25,8 @@ logger = logging.getLogger(__name__)
 FRESHNESS_WINDOW_MINUTES = 30
 PAUSED_RETRY_COOLDOWN_HOURS = 24
 ON_DEMAND_MAX_SUMMARIES_PER_FEED = 5
+ON_DEMAND_SOURCE_COOLDOWN_MAX_RUNS = 2
+ON_DEMAND_SOURCE_COOLDOWN_SECONDS = 600.0
 
 
 async def adjust_subscriber_count(
@@ -192,6 +196,10 @@ class FeedPipelineCoordinator:
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         self._queued_or_active: set[str] = set()
         self._worker_task: asyncio.Task[None] | None = None
+        self._source_cooldown = SlidingWindowRateLimiter(
+            max_requests=ON_DEMAND_SOURCE_COOLDOWN_MAX_RUNS,
+            window_seconds=ON_DEMAND_SOURCE_COOLDOWN_SECONDS,
+        )
 
     def reset(
         self,
@@ -205,6 +213,7 @@ class FeedPipelineCoordinator:
         self._worker_task = None
         self._queue = asyncio.Queue()
         self._queued_or_active.clear()
+        self._source_cooldown.clear()
         self._auto_start = auto_start
         if session_factory is not None:
             self._session_factory = session_factory
@@ -223,6 +232,10 @@ class FeedPipelineCoordinator:
         for raw_id in source_ids:
             sid = str(raw_id)
             if not sid or sid in self._queued_or_active:
+                continue
+            allowed, _ = self._source_cooldown.check(sid)
+            if not allowed:
+                logger.info("Skipping on-demand enqueue for source=%s: cooldown active", sid)
                 continue
             self._queued_or_active.add(sid)
             self._queue.put_nowait(sid)
@@ -302,9 +315,8 @@ class FeedPipelineCoordinator:
         pacing_seconds: float = 0.5,
     ) -> None:
         owns_http = http_client is None
-        client = http_client or httpx.AsyncClient(
-            follow_redirects=False,
-            timeout=httpx.Timeout(15.0),
+        client = http_client or build_safe_http_client(
+            timeout_seconds=15.0,
             limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
         )
         cancelled = False

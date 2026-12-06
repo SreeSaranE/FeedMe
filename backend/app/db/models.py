@@ -254,6 +254,14 @@ class Article(Base):
             "id",
             postgresql_where=text("summary_status = 'completed'"),
         ),
+        Index(
+            "idx_articles_completed_published",
+            "source_id",
+            "published_at",
+            "id",
+            postgresql_where=text("summary_status = 'completed'"),
+        ),
+        Index("idx_articles_published_at", "published_at"),
     )
 
     id: Mapped[str] = mapped_column(Uuid(as_uuid=False), primary_key=True, default=_new_uuid)
@@ -294,6 +302,9 @@ class ArticleSummary(Base):
     """Shared 1:1 AI digest for a summarized article."""
 
     __tablename__ = "article_summaries"
+    __table_args__ = (
+        Index("idx_article_summaries_created_at", "created_at"),
+    )
 
     article_id: Mapped[str] = mapped_column(
         Uuid(as_uuid=False),
@@ -331,6 +342,7 @@ class UserArticleState(Base):
             "bookmarked_at",
             postgresql_where=text("is_bookmarked = true"),
         ),
+        Index("idx_user_article_states_article_id", "article_id"),
     )
 
     user_id: Mapped[str] = mapped_column(
@@ -351,6 +363,9 @@ class UserArticleState(Base):
         Boolean, nullable=False, default=False, server_default="false"
     )
     bookmarked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    client_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
     )

@@ -9,6 +9,7 @@ from urllib.parse import urljoin
 
 import feedparser
 
+from app.core.url_safety import sanitize_http_url
 from app.db.base import utc_now
 
 MAX_ITEMS_PER_FEED = 10
@@ -135,7 +136,9 @@ def _parse_feed_entries_sync(
         raw_link = (entry.get("link") or "").strip()
         if not raw_link:
             continue
-        link = urljoin(feed_url, raw_link)
+        link = sanitize_http_url(raw_link, base_url=feed_url, max_length=2048)
+        if not link:
+            continue
 
         title = strip_html(entry.get("title") or "")
         if not title:

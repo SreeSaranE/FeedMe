@@ -2,9 +2,12 @@ import asyncio
 import hashlib
 import ipaddress
 import socket
+from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
+import httpcore
 import httpx
 
 from app.core.errors import AppError
@@ -49,6 +52,91 @@ def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
     )
 
 
+def _resolve_and_validate_host(hostname: str, port: int) -> str:
+    """Resolve hostname, reject any disallowed internal IP, and return a pinned public IP."""
+    normalized = hostname.strip().lower().rstrip(".")
+    if not normalized:
+        raise ValueError("URL must include a valid hostname")
+
+    if normalized in _BLOCKED_HOSTNAMES or normalized.endswith(
+        (".local", ".internal", ".localhost")
+    ):
+        raise ValueError("URL hostname is not allowed")
+
+    try:
+        ip_obj = ipaddress.ip_address(normalized)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        if _is_disallowed_ip(ip_obj):
+            raise ValueError("URL cannot target private, loopback, or link-local IP addresses")
+        return str(ip_obj)
+
+    try:
+        addr_infos = socket.getaddrinfo(normalized, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError("URL hostname could not be resolved") from exc
+
+    validated_ips: list[str] = []
+    for info in addr_infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if _is_disallowed_ip(resolved_ip):
+            raise ValueError("URL resolves to a disallowed internal IP address")
+        validated_ips.append(str(resolved_ip))
+
+    if not validated_ips:
+        raise ValueError("URL hostname did not resolve to any valid IP address")
+
+    return validated_ips[0]
+
+
+class _SafeAsyncNetworkBackend(httpcore.AnyIOBackend):
+    """Network backend that validates DNS results and pins the resolved IP at connect time."""
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        try:
+            pinned_ip = await asyncio.to_thread(_resolve_and_validate_host, host, port)
+        except ValueError as exc:
+            raise httpcore.ConnectError(str(exc)) from exc
+        return await super().connect_tcp(
+            pinned_ip,
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+
+def build_safe_http_client(
+    *,
+    timeout_seconds: float = 15.0,
+    limits: httpx.Limits | None = None,
+) -> httpx.AsyncClient:
+    """Build an AsyncClient that pins validated public IPs to prevent DNS-rebinding SSRF."""
+    transport = httpx.AsyncHTTPTransport(limits=limits) if limits else httpx.AsyncHTTPTransport()
+    transport._pool._network_backend = _SafeAsyncNetworkBackend()
+    return httpx.AsyncClient(
+        transport=transport,
+        timeout=httpx.Timeout(timeout_seconds),
+        follow_redirects=False,
+    )
+
+
 def validate_external_url(url: str, *, check_dns: bool = True) -> str:
     """Validate an external RSS or article URL against SSRF attacks.
 
@@ -89,23 +177,7 @@ def validate_external_url(url: str, *, check_dns: bool = True) -> str:
         return cleaned
 
     port = parsed.port or (443 if scheme == "https" else 80)
-    try:
-        addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return cleaned
-
-    for info in addr_infos:
-        sockaddr = info[4]
-        if not sockaddr:
-            continue
-        raw_ip = str(sockaddr[0]).split("%", 1)[0]
-        try:
-            resolved_ip = ipaddress.ip_address(raw_ip)
-        except ValueError:
-            continue
-        if _is_disallowed_ip(resolved_ip):
-            raise ValueError("URL resolves to a disallowed internal IP address")
-
+    _resolve_and_validate_host(hostname, port)
     return cleaned
 
 
@@ -190,10 +262,7 @@ async def safe_fetch_bytes(
 
     owns_client = client is None
     req_timeout = httpx.Timeout(timeout_seconds)
-    http_client = client or httpx.AsyncClient(
-        timeout=req_timeout,
-        follow_redirects=False,
-    )
+    http_client = client or build_safe_http_client(timeout_seconds=timeout_seconds)
 
     try:
         for _ in range(max_redirects + 1):

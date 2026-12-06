@@ -117,6 +117,7 @@ export const EditFeedModal: React.FC<EditFeedModalProps> = ({
                 accessibilityLabel="Feed name"
                 value={name}
                 onChangeText={setName}
+                maxLength={160}
               />
 
               <CategoryPicker

@@ -38,10 +38,15 @@ def build_engine(database_url: str | None = None) -> AsyncEngine:
     url = database_url or settings.database_url
 
     connect_args: dict[str, Any] = {}
-    engine_kwargs: dict[str, Any] = {"echo": False, "pool_recycle": 180}
+    engine_kwargs: dict[str, Any] = {
+        "echo": False,
+        "pool_recycle": 180,
+        "pool_pre_ping": True,
+    }
 
     if url.startswith("sqlite"):
         engine_kwargs.pop("pool_recycle", None)
+        engine_kwargs.pop("pool_pre_ping", None)
     else:
         is_supabase = "supabase" in url
         if settings.database_ssl or is_supabase:

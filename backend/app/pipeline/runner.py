@@ -13,6 +13,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.url_safety import build_safe_http_client
 from app.db.base import utc_now
 from app.db.models import Article, ProcessingJob, RssSource
 from app.pipeline.deduplicator import (
@@ -292,9 +293,8 @@ async def poll_single_source(
             )
 
         owns_client = http_client is None
-        client = http_client or httpx.AsyncClient(
-            follow_redirects=False,
-            timeout=httpx.Timeout(15.0),
+        client = http_client or build_safe_http_client(
+            timeout_seconds=15.0,
             limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
         )
         try:
@@ -358,9 +358,8 @@ async def run_feed_poll_batch(
             )
 
             owns_client = http_client is None
-            client = http_client or httpx.AsyncClient(
-                follow_redirects=False,
-                timeout=httpx.Timeout(15.0),
+            client = http_client or build_safe_http_client(
+                timeout_seconds=15.0,
                 limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
             )
             try:
@@ -420,6 +419,29 @@ async def run_feed_poll_batch(
                 articles_inserted=articles_inserted,
                 job_id=job_id,
             )
+        except asyncio.CancelledError:
+            logger.warning("Feed poll batch cancelled during shutdown")
+            try:
+                await asyncio.shield(db.rollback())
+                cancel_status = "partial" if feeds_processed > 0 else "failed"
+                await asyncio.shield(
+                    db.execute(
+                        update(ProcessingJob)
+                        .where(ProcessingJob.id == job_id)
+                        .values(
+                            status=cancel_status,
+                            feeds_processed=feeds_processed,
+                            articles_inserted=articles_inserted,
+                            error_summary="Cancelled during shutdown",
+                            finished_at=utc_now(),
+                        )
+                        .execution_options(synchronize_session=False)
+                    )
+                )
+                await asyncio.shield(db.commit())
+            except Exception:
+                await db.rollback()
+            raise
         except Exception as exc:
             logger.exception("Feed poll batch crashed: %s", exc)
             await db.rollback()

@@ -3,7 +3,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.me import _get_or_create_profile
+from app.api.v1.feeds import subscription_mutation_rate_limiter
 from app.core.auth import AuthenticatedUser, get_current_user
 from app.core.errors import AppError
 from app.db.base import utc_now
@@ -15,11 +15,14 @@ from app.pipeline.coordinator import (
     coordinator,
     identify_sources_needing_work,
 )
+from app.services.profile_service import (
+    MAX_SUBSCRIPTIONS_PER_USER,
+    MAX_TOPICS_PER_USER,
+    active_subscription_count,
+    get_or_create_profile,
+)
 
 router = APIRouter(tags=["Topics"])
-
-MAX_TOPICS_PER_USER = 10
-MAX_SUBSCRIPTIONS_PER_USER = 50
 
 
 class TopicItemResponse(BaseModel):
@@ -83,7 +86,8 @@ async def replace_my_topics(
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> UpdateUserTopicsResponse:
-    await _get_or_create_profile(db, current_user)
+    subscription_mutation_rate_limiter.enforce(current_user.id)
+    await get_or_create_profile(db, current_user)
 
     # Deduplicate preserving order
     requested_ids = list(dict.fromkeys(tid.strip() for tid in payload.topic_ids if tid.strip()))
@@ -158,16 +162,7 @@ async def replace_my_topics(
     added_subscriptions = 0
     activated_source_ids: list[str] = []
     if payload.auto_subscribe_defaults and new_topic_ids:
-        current_sub_count = int(
-            (
-                await db.execute(
-                    select(func.count(UserSubscription.id)).where(
-                        UserSubscription.user_id == current_user.id,
-                        UserSubscription.deleted_at.is_(None),
-                    )
-                )
-            ).scalar_one()
-        )
+        current_sub_count = await active_subscription_count(db, current_user.id)
         remaining_slots = max(0, MAX_SUBSCRIPTIONS_PER_USER - current_sub_count)
 
         default_sources = (
